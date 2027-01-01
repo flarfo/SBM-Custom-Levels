@@ -47,8 +47,18 @@
       <SpecificVersion>False</SpecificVersion>
       <HintPath>..\ref\Catobyte.Networking.dll</HintPath>
     </Reference>
+    <Reference Include="Catobyte.Networking.NetworkSessionId.Steam">
+      <HintPath>..\ref\Catobyte.Networking.NetworkSessionId.Steam.dll</HintPath>
+    </Reference>
+    <Reference Include="Catobyte.Networking.NetworkUserId.Steam">
+      <HintPath>..\ref\Catobyte.Networking.NetworkUserId.Steam.dll</HintPath>
+    </Reference>
     <Reference Include="Catobyte.Networking.Physics">
       <HintPath>..\ref\Catobyte.Networking.Physics.dll</HintPath>
+    </Reference>
+    <Reference Include="Catobyte.SaveFile, Version=0.0.0.0, Culture=neutral, processorArchitecture=MSIL">
+      <SpecificVersion>False</SpecificVersion>
+      <HintPath>..\ref\Catobyte.SaveFile.dll</HintPath>
     </Reference>
     <Reference Include="Catobyte.Settings, Version=0.0.0.0, Culture=neutral, processorArchitecture=MSIL">
       <SpecificVersion>False</SpecificVersion>
@@ -128,6 +138,9 @@
     <Reference Include="UnityEngine.CoreModule">
       <HintPath>..\ref\UnityEngine.CoreModule.dll</HintPath>
     </Reference>
+    <Reference Include="UnityEngine.TextRenderingModule">
+      <HintPath>C:\Program Files (x86)\Steam\steamapps\common\Super Bunny Man\Super Bunny Man_Data\Managed\UnityEngine.TextRenderingModule.dll</HintPath>
+    </Reference>
     <Reference Include="UnityEngine.IMGUIModule">
       <HintPath>C:\Program Files (x86)\Steam\steamapps\common\Super Bunny Man\Super Bunny Man_Data\Managed\UnityEngine.IMGUIModule.dll</HintPath>
     </Reference>
@@ -165,6 +178,9 @@
     <Compile Include="SBMCustomLevels\Editor\EditorSelectable.cs" />
     <Compile Include="SBMCustomLevels\Editor\EditorUI.cs" />
     <Compile Include="SBMCustomLevels\Extensions.cs" />
+    <Compile Include="SBMCustomLevels\GuestCompatibility.cs" />
+    <Compile Include="SBMCustomLevels\LevelTransfer.cs" />
+    <Compile Include="SBMCustomLevels\NoticePopup.cs" />
     <Compile Include="SBMCustomLevels\Object Wrappers\ColorBlockObject.cs" />
     <Compile Include="SBMCustomLevels\Object Wrappers\LegacyJSONObjectContainer.cs" />
     <Compile Include="SBMCustomLevels\Object Wrappers\SeeSawObject.cs" />

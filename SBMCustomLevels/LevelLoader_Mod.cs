@@ -1,6 +1,7 @@
 ﻿using BepInEx;
 using HarmonyLib;
 using UnityEngine;
+using UnityEngine.SceneManagement;
 using System.IO;
 using System.Reflection;
 using System.Linq;
@@ -10,7 +11,7 @@ using SBM_CustomLevels.Objects;
 
 namespace SBM_CustomLevels
 {
-    [BepInPlugin("flarfo.sbm.customlevels", "SBM_CustomLevels", "1.4.0")]
+    [BepInPlugin("flarfo.sbm.customlevels", "SBM_CustomLevels", "1.5.0")]
     public class LevelLoader_Mod : BaseUnityPlugin
     {
         private readonly string pluginName = "SBM_LevelLoader";
@@ -37,6 +38,9 @@ namespace SBM_CustomLevels
             Harmony harmony = new Harmony(pluginName);
 
             harmony.PatchAll();
+
+            // The physics backend starts after plugins load on Unity 6; touching it from Awake crashes the game.
+            SceneManager.sceneLoaded += (scene, mode) => Physics.IgnoreLayerCollision(5, 0); // UI layer for no collision
 
             Logger.LogInfo($"Plugin {pluginName} is loaded!");
 
@@ -70,6 +74,25 @@ namespace SBM_CustomLevels
 
             GameObject menuManager = new GameObject("MenuManager", typeof(MenuManager));
             menuManager.hideFlags = HideFlags.HideAndDontSave;
+
+            GameObject guestCompatibility = new GameObject("GuestCompatibility", typeof(GuestCompatibility));
+            guestCompatibility.hideFlags = HideFlags.HideAndDontSave;
+
+            // Plugins load before the engine has finished starting on Unity 6, and setting up Standard shader
+            // materials that early crashes the game. Wait for the first scene.
+            SceneManager.sceneLoaded += LoadBundleAssets;
+        }
+
+        private void LoadBundleAssets(Scene scene, LoadSceneMode mode)
+        {
+            SceneManager.sceneLoaded -= LoadBundleAssets;
+
+            Shader standardShader = Shader.Find("Standard");
+            bool exists = standardShader != null && standardShader.isSupported;
+
+            Debug.Log($"Standard shader exists and is supported: {exists}");
+
+            Logger.LogInfo("Loading sbm-bundle assets...");
 
             AssetBundle sbmBundle = GetAssetBundleFromResources("sbm-bundle");
 
@@ -107,12 +130,51 @@ namespace SBM_CustomLevels
 
             sbmBundle.Unload(false);
 
+            // Must happen before anything is instantiated from these assets.
+            UseGameStandardShader(standardShader,
+                new[] { EditorManager.fakeWater, EditorManager.iceSledSpikesGuide, EditorManager.playerSpawn,
+                    EditorManager.scaffoldingBlock, EditorManager.scaffoldingCorner, EditorManager.scaffoldPanelBlack,
+                    EditorManager.scaffoldPanelBrown, EditorManager.colorBlock, EditorManager.colorBlockCorner,
+                    MinecartRailHelper.railNodeHandle },
+                new[] { MinecartRailHelper.railMaterial, SplineMakerHelper.splineMaterial });
+
             EditorManager.playerSpawn.layer = 5; // UI layer for no collision
             MinecartRailHelper.railNodeHandle.layer = 5; // UI layer for no collision
             SplineMakerHelper.splineNodeHandle.layer = 5; // UI layer for no collision
-            Physics.IgnoreLayerCollision(5, 0);
+
+            Logger.LogInfo("Assets loaded.");
         }
         
+        /// <summary>
+        /// Points bundled materials that use the Standard shader at the game's own copy of it.
+        /// </summary>
+        private static void UseGameStandardShader(Shader standardShader, GameObject[] prefabs, Material[] materials)
+        {
+            var allMaterials = prefabs
+                .SelectMany(prefab => prefab.GetComponentsInChildren<Renderer>(true))
+                .SelectMany(renderer => renderer.sharedMaterials)
+                .Concat(materials)
+                .Where(material => material != null)
+                .Distinct();
+
+            foreach (Material material in allMaterials)
+            {
+                // A shader that isn't in the bundle or the game shows up as Unity's error shader.
+                string shaderName = material.shader != null ? material.shader.name : null;
+
+                if (shaderName != null && shaderName != "Standard" && shaderName != "Hidden/InternalErrorShader")
+                {
+                    continue;
+                }
+
+                int renderQueue = material.rawRenderQueue;
+                material.shader = standardShader;
+                material.renderQueue = renderQueue;
+
+                Debug.Log($"Replaced shader on material {material.name} (was {shaderName ?? "missing"})");
+            }
+        }
+
         public static void UpdateWorldsList()
         {
             worldsList.Clear();
@@ -159,9 +221,13 @@ namespace SBM_CustomLevels
             var resourceName = execAssembly.GetManifestResourceNames()
                 .Single(str => str.EndsWith(fileName));
 
+            // LoadFromStream reads the stream again on every LoadAsset, so it can't be closed here.
+            // Loading from memory avoids having to keep a stream alive alongside the bundle.
             using (var stream = execAssembly.GetManifestResourceStream(resourceName))
+            using (var buffer = new MemoryStream())
             {
-                return AssetBundle.LoadFromStream(stream);
+                stream.CopyTo(buffer);
+                return AssetBundle.LoadFromMemory(buffer.ToArray());
             }
         }
 
@@ -194,23 +260,12 @@ namespace SBM_CustomLevels
         public List<Level> levels = new List<Level>();
         public string worldPath;
 
-        private string _name;
-        public string Name
+        public string Name { get; private set; }
+
+        // the party level folders hold any number of unrelated levels rather than a numbered series
+        private bool IsParty
         {
-            get { return _name; }
-
-            set
-            {
-                _name = value;
-
-                _worldHash = GetHashFromName();
-            }
-        }
-
-        private ulong _worldHash;
-        public ulong WorldHash 
-        {
-            get { return _worldHash; }
+            get { return Name == "Deathmatch" || Name == "Basketball" || Name == "Carrot Grab"; }
         }
 
         public World(string name)
@@ -226,128 +281,39 @@ namespace SBM_CustomLevels
 
             if (Directory.Exists(worldPath))
             {
-                foreach (var dir in Directory.GetFiles(worldPath, "*.sbm"))
+                IEnumerable<string> files = Directory.GetFiles(worldPath, "*.sbm");
+
+                // new party levels go last, whatever the others are called
+                if (IsParty)
+                {
+                    files = files.OrderBy(file => File.GetCreationTimeUtc(file));
+                }
+                else // by number, since alphabetically 10 comes before 2
+                {
+                    files = files.OrderBy(file => ulong.TryParse(Path.GetFileNameWithoutExtension(file), out ulong number) ? number : ulong.MaxValue);
+                }
+
+                foreach (var dir in files)
                 {
                     string fileName = Path.GetFileNameWithoutExtension(dir);
 
-                    if (ulong.TryParse(fileName, out ulong result))
+                    // party levels can be called anything
+                    if (IsParty || ulong.TryParse(fileName, out _))
                     {
-                        levels.Add(new Level(dir, result));
+                        levels.Add(new Level(dir));
                     }
                 }
             }
-        }
-
-        private ulong GetHashFromName()
-        {
-            string hash = "";
-            char[] name;
-
-            if (Name.Length > 18)
-            {
-                name = Name.Take(18).ToArray();
-            }
-            else
-            {
-                name = Name.ToArray();
-            }
-
-            // convert name to list of integers
-            for (int i = 0; i < name.Length; i++)
-            {
-                char c = name[i];
-                int value;
-
-                if (char.IsLetter(c))
-                {
-                    // convert character to its alphabetical position 'A' = 0, 'B' = 1, ...
-                    value = char.ToUpper(c) - 65;
-                    // if greater than 9, overflow back to 0, since 9 is largest single digit integer.
-                    value %= 9;
-                }
-                else if (char.IsDigit(c))
-                {
-                    value = (int)char.GetNumericValue(c);
-                }
-                else if (char.IsWhiteSpace(c))
-                {
-                    value = 0;
-                }
-                else if (char.IsSymbol(c) || char.IsPunctuation(c))
-                {
-                    // INVALID: <>:"/\|?*
-                    // use most common symbols for unique number identities
-                    switch(c)
-                    {
-                        case '!':
-                            value = 1;
-                            break;
-                        case '_':
-                            value = 1;
-                            break;
-                        case '#':
-                            value = 2;
-                            break;
-                        case '$':
-                            value = 3;
-                            break;
-                        case '+':
-                            value = 4;
-                            break;
-                        case '^':
-                            value = 5;
-                            break;
-                        case '&':
-                            value = 6;
-                            break;
-                        case '(':
-                            value = 7;
-                            break;
-                        case ')':
-                            value = 8;
-                            break;
-                        case '-':
-                            value = 9;
-                            break;
-                        default:
-                            continue;
-                    }
-                }
-                else
-                {
-                    hash += "9";
-                    continue;
-                }
-                hash += value;
-            }
-            
-            // add 'salt' to ensure numerically equivalent names don't produce the same hash. 
-            ulong total = 0;
-            for (int i = 0; i < hash.Length; i++)
-            {
-                total += (ulong)char.GetNumericValue(hash[i]);
-            }
-            
-            ulong final = ulong.Parse(hash) + total;
-            
-            if (final > ulong.MaxValue)
-            {
-                final = ulong.MaxValue - total;
-            }
-            
-            return final;
         }
     }
 
     public sealed class Level
     {
         public string levelPath;
-        public ulong levelHash;
 
-        public Level(string _levelPath, ulong _levelHash = 0)
+        public Level(string _levelPath)
         {
             levelPath = _levelPath;
-            levelHash = _levelHash;
         }
     }
 }

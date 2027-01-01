@@ -11,6 +11,7 @@ using SBM_CustomLevels.ObjectWrappers;
 using SBM_CustomLevels.Objects;
 using SceneSystem = SBM.Shared.SceneSystem;
 using Systems = SBM.Shared.Systems;
+using static SBM_CustomLevels.Extensions.Extensions;
 
 namespace SBM_CustomLevels
 {
@@ -26,6 +27,9 @@ namespace SBM_CustomLevels
 
         public static bool lastLevelWasEditor = false;
         public static bool loading = false;
+
+        // custom story world to select again when the menu comes back
+        public static string worldToReselect = null;
 
         private static bool inLevel;
 
@@ -43,6 +47,8 @@ namespace SBM_CustomLevels
 
         public int levelNumber;
         public string currentLevel;
+        // contents of the level being loaded or played
+        private string levelText;
         public World currentWorld;
 
         public string PreviousSceneName { get; private set; }
@@ -92,7 +98,7 @@ namespace SBM_CustomLevels
                 sceneBundle.Unload(true);
 
                 Scene sceneByName = SceneManager.GetSceneByName("base level");
-                SceneSystem.CurrentScene = sceneByName;
+                SetStaticPropertyValue(typeof(SceneSystem), "CurrentScene", sceneByName);
 
                 foreach (GameObject gameObject in SceneManager.GetSceneByName("Systems").GetRootGameObjects())
                 {
@@ -117,6 +123,9 @@ namespace SBM_CustomLevels
 
                     EditorManager.instance.InitializeEditor();
 
+                    // the game only allows pausing when these match, and this scene has no build index
+                    SceneSystem.TargetSceneIndex = SceneSystem.CurrentSceneIndex;
+
                     loading = false;
                 }
                 else
@@ -126,7 +135,7 @@ namespace SBM_CustomLevels
 
                     lastWorldStyle = worldStyle;
 
-                    string rawText = File.ReadAllText(path);
+                    string rawText = levelText;
 
                     try
                     {
@@ -173,6 +182,8 @@ namespace SBM_CustomLevels
                         Instantiate(Resources.Load("prefabs/level/LevelPrefab_CarrotGrab") as GameObject);
                         break;
                 }
+
+                StartCoroutine(FadeInLevel());
 
                 if (isEditor)
                 {
@@ -633,8 +644,9 @@ namespace SBM_CustomLevels
                     var pistonPlatform = loadedObject.GetComponent<SBM.Objects.World5.PistonPlatform>();
                     pistonPlatform.pistonMaxTravel = pistonObject.pistonMaxTravel;
                     pistonPlatform.extraShaftLength = pistonObject.pistonShaftLength;
+                    pistonPlatform.SetupJoint(); // the joint's travel limit was set from the prefab's value on creation
 
-                    if (pistonObject.keyframes.Count > 0)
+                    if (pistonObject.keyframes.Count > 1)
                     {
                         pistonPlatform.movement = true;
                         pistonPlatform.normalizedLengthVsTime = new AnimationCurve(pistonObject.keyframes.ToArray());
@@ -734,24 +746,99 @@ namespace SBM_CustomLevels
             return worldStyle;
         }
 
-        public void BeginLoadLevel(bool isEditor, bool newLevel, string path, int level, LevelType levelType, World world = null)
+        // returns false if another level is already loading, or this one is too big to send to guests
+        public bool BeginLoadLevel(bool isEditor, bool newLevel, string path, int level, LevelType levelType, World world = null)
         {
             if (!File.Exists(path))
             {
                 throw new Exception("Level does not exist!");
             }
 
-            if (File.ReadAllBytes(path).Length == 0 && !isEditor)
+            string text = File.ReadAllText(path);
+
+            if (text.Length == 0 && !isEditor)
             {
                 throw new Exception("Empty level attempted to load! Make sure to save in editor first.");
             }
 
             if (loading)
             {
+                return false;
+            }
+
+            // guests are sent the level before it starts here
+            if (!isEditor && SBM.Shared.Networking.NetworkSystem.IsInSession)
+            {
+                World sentWorld = world ?? currentWorld;
+
+                bool sent = MultiplayerManager.SendLevel(new LevelPackage
+                {
+                    worldName = levelType == LevelType.Story && sentWorld != null ? sentWorld.Name : levelType.ToString(),
+                    levelNumber = level,
+                    levelType = levelType,
+                    text = text
+                });
+
+                if (!sent)
+                {
+                    return false;
+                }
+            }
+
+            if (!isEditor)
+            {
+                if (world != null)
+                {
+                    currentWorld = world;
+
+                    if (levelType == LevelType.Story)
+                    {
+                        worldToReselect = world.Name;
+                    }
+                }
+
+                currentLevel = path;
+            }
+
+            StartLoading(isEditor, newLevel, path, text, level, levelType);
+            return true;
+        }
+
+        // loads a level sent by the host, which doesn't have to exist on this computer
+        public void BeginLoadReceivedLevel(LevelPackage package)
+        {
+            switch (package.levelType)
+            {
+                case LevelType.Story:
+                case LevelType.Basketball:
+                case LevelType.Deathmatch:
+                case LevelType.CarrotGrab:
+                    break;
+                default:
+                    throw new Exception("Unknown level type: " + package.levelType);
+            }
+
+            if (loading)
+            {
+                Debug.LogError("Ignored the host's level: another level is still loading.");
                 return;
             }
 
+            // the host decides what comes next
+            currentWorld = null;
+            currentLevel = null;
+            levelNumber = package.levelNumber;
+
+            // selected again in the menu if this computer has a world with the same name
+            worldToReselect = package.levelType == LevelType.Story ? package.worldName : null;
+
+            StartLoading(false, false, null, package.text, package.levelNumber, package.levelType);
+        }
+
+        private void StartLoading(bool isEditor, bool newLevel, string path, string text, int level, LevelType levelType)
+        {
             loading = true;
+            levelText = text;
 
             PreviousSceneName = SceneManager.GetActiveScene().name;
 
@@ -762,40 +849,69 @@ namespace SBM_CustomLevels
 
             if (!isEditor)
             {
-                if (world != null)
-                {
-                    currentWorld = world;
-                }
-
-                currentLevel = path;
-
                 if (!LevelManager.InLevel && levelType == LevelType.Story)
                 {
                     SBM.Shared.Cameras.MenuCamera menuCamera = GameObject.FindGameObjectWithTag("MainCamera").GetComponent<SBM.Shared.Cameras.MenuCamera>();
                     menuCamera.targetPos = new Vector3(-0.715f, 4.05f, 21.96f);
                     menuCamera.targetLookAt = new Vector3(-0.63f, 5.76f, 27.03f);
 
-                    SBM.UI.Utilities.Focus.UIFocusable.FocusedObject.gameObject.transform.parent.GetComponent<SBM.UI.Utilities.Transitioner.UITransitioner>().Transition_Out_To_Right(); //parent of level button is level selector
+                    FindInactiveGameObject("Level Selector").GetComponent<SBM.UI.Utilities.Transitioner.UITransitioner>().Transition_Out_To_Right();
                     SBM.UI.Utilities.Focus.UIFocusable.ReleaseFocusedObject();
-                    wormholeManager.WormholeAnimation(path, level, levelType);
+                    wormholeManager.WormholeAnimation(level, levelType);
                 }
                 else
                 {
                     InLevel = true;
 
-                    SceneSystem.Unload(PreviousSceneName).completed += delegate (AsyncOperation o)
-                    {
-                        LoadLevel(isEditor, newLevel, path, levelType);
-                    };
+                    StartCoroutine(FadeOutAndUnload(PreviousSceneName, () => LoadLevel(isEditor, newLevel, path, levelType)));
 
                 }   
             }
             else
             {
-                SceneSystem.Unload(PreviousSceneName).completed += delegate (AsyncOperation o)
+                StartCoroutine(FadeOutAndUnload(PreviousSceneName, () => LoadLevel(isEditor, newLevel, path, LevelManager.LevelType.Editor)));
+            }
+        }
+
+        private static SBM.UI.Components.ScreenFader FindScreenFader()
+        {
+            // faders switch themselves off after fading in, but one under a disabled parent can't be shown at all
+            return UnityEngine.Object.FindObjectsOfType<SBM.UI.Components.ScreenFader>(true)
+                .FirstOrDefault(fader => !fader.transform.parent || fader.transform.parent.gameObject.activeInHierarchy);
+        }
+
+        private IEnumerator FadeOutAndUnload(string sceneName, Action onUnloaded)
+        {
+            SBM.UI.Components.ScreenFader fader = FindScreenFader();
+
+            if (fader)
+            {
+                SBM.UI.Utilities.Focus.UIFocusable.ReleaseFocusedObject();
+                fader.FadeOut();
+
+                while (fader && fader.isActiveAndEnabled && fader.IsFading)
                 {
-                    LoadLevel(isEditor, newLevel, path, LevelManager.LevelType.Editor);
-                };
+                    yield return null;
+                }
+            }
+
+            SceneSystem.Unload(sceneName).completed += delegate (AsyncOperation o)
+            {
+                onUnloaded();
+            };
+        }
+
+        private IEnumerator FadeInLevel()
+        {
+            // The first frames of a new level take long enough to use up the whole fade, so start it after them.
+            yield return null;
+            yield return null;
+
+            SBM.UI.Components.ScreenFader fader = FindScreenFader();
+
+            if (fader)
+            {
+                fader.FadeIn();
             }
         }
 
@@ -803,7 +919,7 @@ namespace SBM_CustomLevels
         {
             string nextLevel = "";
 
-            if (currentLevel != null)
+            if (currentLevel != null && currentWorld != null)
             {
                 if (currentWorld.levels.Count - 1 > levelNumber-1) // if next level exists... levelNumber-1 since level number is + 1.
                 {
@@ -853,26 +969,11 @@ namespace SBM_CustomLevels
             return bg;
         }
 
-        public static void FadeOutCustomScene(Color start, Color end, SBM.UI.Components.ScreenFader screenFader)
-        {
-            screenFader.gameObject.SetActive(true);
-            screenFader.startColor = start;
-            screenFader.endColor = end;
-            screenFader.fadeStartTime = Time.realtimeSinceStartup;
-
-            PropertyInfo property = typeof(SBM.UI.Components.ScreenFader).GetProperty("IsFading"); //access private setter for "IsFading"
-            property.DeclaringType.GetProperty("IsFading");
-            property.GetSetMethod(true).Invoke(screenFader, new object[] { true });
-
-            SBM.Shared.Audio.AudioSystem.FadeOutMusicVolume();
-        }
-
         public class WormholeTransitionManager : MonoBehaviour
         {
             private SBM.UI.MainMenu.StoryMode.UIStoryModeRagdolls ragdolls;
 
             private int level;
-            private string path;
             private LevelType levelType;
 
             private void Awake()
@@ -888,11 +989,10 @@ namespace SBM_CustomLevels
                 }
             }
 
-            public void WormholeAnimation(string _path, int _level, LevelType _levelType)
+            public void WormholeAnimation(int _level, LevelType _levelType)
             {
                 ragdolls = GameObject.Find("Ragdolls (Story Mode)").GetComponent<SBM.UI.MainMenu.StoryMode.UIStoryModeRagdolls>();
 
-                path = _path;
                 level = _level;
                 levelType = _levelType;
 
@@ -1033,7 +1133,8 @@ namespace SBM_CustomLevels
                             return true;
                         case 7:
                             state = -1;
-                            FadeOutCustomScene(transitionManager.ragdolls.screenFader.transparent, transitionManager.ragdolls.screenFader.black, transitionManager.ragdolls.screenFader); //update here
+                            transitionManager.ragdolls.screenFader.FadeOut();
+                            SBM.Shared.Audio.AudioSystem.FadeOutMusicVolume();
                             current = new WaitWhile(new Func<bool>(transitionManager.BeginTransition_5));
                             state = 8;
                             return true;
@@ -1046,7 +1147,7 @@ namespace SBM_CustomLevels
                                 LevelManager.InLevel = true;
                                 LevelManager.instance.levelNumber = transitionManager.level;
 
-                                LevelManager.instance.LoadLevel(false, false, transitionManager.path, transitionManager.levelType);
+                                LevelManager.instance.LoadLevel(false, false, null, transitionManager.levelType);
                             };
 
                             return false;

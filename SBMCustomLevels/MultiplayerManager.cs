@@ -1,9 +1,11 @@
-﻿using System;
+using System;
 using System.IO;
 using System.Collections.Generic;
 using System.Linq;
 using Catobyte.Networking;
+using Catobyte.Networking.Physics;
 using SBM.Shared.Networking;
+using SBM.UI;
 using HarmonyLib;
 using UnityEngine;
 using UnityEngine.UI;
@@ -16,40 +18,29 @@ namespace SBM_CustomLevels
     [HarmonyPatch]
     static class MultiplayerManager
     {
-        private static string level;
-
-        public static string LevelID
-        {
-            get
-            {
-                return level;
-            }
-            private set
-            {
-                level = value;
-            }
-        }
+        private static Dictionary<ushort, DateTime> timeOfLastRemoteDataByAgentId = new Dictionary<ushort, DateTime>();
 
         private static UIFocusable onlineInviteButton;
         private static UIFocusable localInviteButton;
 
         private static List<GameObject> connectedPlayerUIs = new List<GameObject>();
 
-        private static NetworkChannel CustomChannel;
+        public const int MaxPlayers = 4;
+        private const string FullMessage = "There is only room for 4 players.";
+        public const string ExtraPlayersRemovedMessage = "Extra local players were removed: there is only room for 4 players.";
+        private static ModMessage outgoing;
+        private static readonly LevelAssembler assembler = new LevelAssembler();
+
+        // The game numbers its channels in the order they are registered, so registering one for the mod would shift
+        // them and unmodded players could not connect. Use a fixed number far above the game's instead; unmodded
+        // games ignore packets on channels they don't listen to.
+        private static readonly NetworkChannel CustomChannel = (byte)200;
 
         #region Receive
-        // add custom network channel for handling mod specific traffic
-        [HarmonyPatch(typeof(NetworkSystem.Channels), "Initialize")]
-        [HarmonyPrefix]
-        static void AddCustomChannel()
-        {
-            CustomChannel = NetworkChannel.RegisterChannel();
-        }
-
-        // create new packet receiver for "OnReceivedCustomLevelData" so mod specific data can be sent between client and server.
+        // create new packet receiver so mod specific data can be sent between client and server.
         [HarmonyPatch(typeof(NetworkSystem), "OnNetworkSession_MemberJoined")]
         [HarmonyPrefix]
-        static void UpdatePacketReceivers(NetworkSystem __instance, NetworkUserId memberId)
+        static void UpdatePacketReceivers(NetworkSystem __instance, Catobyte.Networking.NetworkUserId memberId)
         {
             bool userIsLocal = Network.Service.UserIsLocal(memberId);
 
@@ -60,147 +51,81 @@ namespace SBM_CustomLevels
             else
             {
                 // clear existing player roster, since it is updated again in ConfigureCoopPlayersForNetworkPlay
-                OverrideCoopPlayerProfileCount();
+                // OverrideCoopPlayerProfileCount();
                 // Debug.Log($"OnNetworkSession_MemberJoined {Network.Service.GetUsernameById(memberId)}");
-                Network.Session.SubscribeToReceive<CustomSceneData>(memberId, CustomChannel, new OnDataReceived(OnReceivedCustomLevelData), true);
+                // false: every message counts, where true would only pass on the last one of each frame
+                Network.Session.SubscribeToReceive<ModMessage>(memberId, CustomChannel, new OnDataReceived(OnReceivedModMessage), false);
             }
         }
 
-        private static string GetLevelByHash(string worldName, ulong levelHash)
+        private static void OnReceivedModMessage(NetworkUserId id, TickNumber tickNumber, NetworkData data)
         {
-            foreach (World world in LevelLoader_Mod.worldsList)
-            {
-                if (world.Name == worldName)
-                {
-                    foreach (Level level in world.levels)
-                    {
-                        if (level.levelHash == levelHash)
-                        {
-                            return level.levelPath;
-                        }
-                    }
-                }
-            }
-
-            return null;
-        }
-
-        private static void OnReceivedCustomLevelData(NetworkUserId id, TickNumber tickNumber, NetworkData data)
-        {
-            if (NetworkSystem.instance == null)
+            if (NetworkSystem.instance == null || NetworkSystem.instance.GetUserById(id) == null)
             {
                 return;
             }
 
-            NetworkUser userById = NetworkSystem.instance.GetUserById(id);
+            ModMessage message = (ModMessage)data;
 
-            if (userById != null)
+            if (message.version != ModMessage.ProtocolVersion)
             {
-                CustomSceneData sceneData = userById.ReceiveData<CustomSceneData>(data);
+                return;
+            }
 
-                Debug.Log("CUSTOM WORLD: " + sceneData.world);
-                Debug.Log("CUSTOM LEVEL: " + sceneData.level);
-                Debug.Log("LEVEL TYPE: " + (LevelManager.LevelType)sceneData.levelType);
-
-                LevelManager.LevelType levelType = (LevelManager.LevelType)sceneData.levelType;
-
-                // escape condition if nonexistant level loads or other fault in transmitting level
-                if (sceneData.level == ushort.MaxValue)
+            if (NetworkSystem.IsHost)
+            {
+                if (message.kind == ModMessage.Kind.Hello)
                 {
-                    if (LevelManager.InLevel)
-                    {
-                        SBM.Shared.SceneSystem.LoadScene("Menu");
-                        return;
-                    }
+                    GuestCompatibility.OnHello(id);
                 }
 
-                string receivedLevel = "";
+                return;
+            }
 
-                // if level type is party, determine and send level based on level itself, not world
-                if (levelType == LevelManager.LevelType.Deathmatch)
+            // only the host picks levels, and other guests' announcements are for the host
+            if (id != Network.Session.HostId)
+            {
+                return;
+            }
+
+            if (message.kind == ModMessage.Kind.ReturnToMenu)
+            {
+                if (LevelManager.InLevel)
                 {
-                    if (!Directory.Exists(LevelLoader_Mod.deathmatchPath))
-                    {
-                        if (LevelManager.InLevel)
-                        {
-                            SBM.Shared.SceneSystem.LoadScene("Menu");
-                        }
-
-                        Debug.Log("World not found! Potential mismatch between client and server?");
-                        return;
-                    }
-
-                    receivedLevel = GetLevelByHash("Deathmatch", sceneData.world);
+                    SBM.Shared.SceneSystem.LoadScene("Menu");
                 }
-                else if (levelType == LevelManager.LevelType.Basketball)
+            }
+            else if (message.kind == ModMessage.Kind.Level)
+            {
+                byte[] levelData = assembler.Add(message);
+
+                if (levelData != null)
                 {
-                    if (!Directory.Exists(LevelLoader_Mod.basketballPath))
-                    {
-                        if (LevelManager.InLevel)
-                        {
-                            SBM.Shared.SceneSystem.LoadScene("Menu");
-                        }
-
-                        Debug.Log("World not found! Potential mismatch between client and server?");
-                        return;
-                    }
-
-                    receivedLevel = GetLevelByHash("Basketball", sceneData.world);
+                    LoadReceivedLevel(levelData);
                 }
-                else if (levelType == LevelManager.LevelType.CarrotGrab)
+            }
+        }
+
+        private static void LoadReceivedLevel(byte[] levelData)
+        {
+            try
+            {
+                LevelPackage package = LevelPackage.Unpack(levelData);
+
+                Debug.Log($"[SBM Custom Levels] Received {package.levelType} level from host: {package.worldName}, level {package.levelNumber} ({levelData.Length} bytes)");
+
+                LevelManager.instance.BeginLoadReceivedLevel(package);
+            }
+            catch (Exception ex)
+            {
+                Debug.LogException(ex);
+                LevelManager.loading = false;
+                NoticePopup.Show("The host's level could not be loaded.");
+
+                if (LevelManager.InLevel)
                 {
-                    if (!Directory.Exists(LevelLoader_Mod.carrotGrabPath))
-                    {
-                        if (LevelManager.InLevel)
-                        {
-                            SBM.Shared.SceneSystem.LoadScene("Menu");
-                        }
-
-                        Debug.Log("World not found! Potential mismatch between client and server?");
-                        return;
-                    }
-
-                    receivedLevel = GetLevelByHash("Carrot Grab", sceneData.world);
+                    SBM.Shared.SceneSystem.LoadScene("Menu");
                 }
-                else // if not party level type, determine id of level based on index in the sent world
-                {
-                    World receivedWorld = null;
-
-                    foreach (World world in LevelLoader_Mod.worldsList)
-                    {
-                        if (world.WorldHash == sceneData.world)
-                        {
-                            receivedWorld = world;
-                        }
-                    }
-
-                    if (receivedWorld == null)
-                    {
-                        if (LevelManager.InLevel)
-                        {
-                            SBM.Shared.SceneSystem.LoadScene("Menu");
-                        }
-
-                        Debug.Log("World not found! Potential mismatch between client and server?");
-                        return;
-                    }
-                    else if (sceneData.level > receivedWorld.levels.Count - 1)
-                    {
-                        if (LevelManager.InLevel)
-                        {
-                            SBM.Shared.SceneSystem.LoadScene("Menu");
-                        }
-
-                        Debug.Log("Level not found! Potential mismatch between client and server?");
-                        return;
-                    }
-
-                    LevelManager.instance.BeginLoadLevel(false, false, receivedWorld.levels[sceneData.level].levelPath, sceneData.level + 1, levelType, receivedWorld); // add isNetworkClient ?
-                    return;
-                }
-
-                // if level type is party, determine and send level based on level itself, not world
-                LevelManager.instance.BeginLoadLevel(false, false, receivedLevel, sceneData.level + 1, levelType);
             }
         }
 
@@ -213,20 +138,111 @@ namespace SBM_CustomLevels
         // GameManagerStory needs to start round!
         // NetworkSystem.SceneIsSyncedWithRemoteUsers is FALSE! GameManager yields null until this is TRUE!
 
-        // if (custom level to be loaded)
-        public static void SendCustomLevelData(ulong world, int level, LevelManager.LevelType levelType)
+        // sends a level to every guest, returns false if it can't be sent
+        public static bool SendLevel(LevelPackage package)
+        {
+            if (!Network.Session.Exists)
+            {
+                return true;
+            }
+
+            byte[] data = package.Pack();
+
+            if (data == null)
+            {
+                NoticePopup.Show("This level is too big to play online.");
+                return false;
+            }
+
+            int partCount = (data.Length + ModMessage.MaxPartBytes - 1) / ModMessage.MaxPartBytes;
+
+            Debug.Log($"[SBM Custom Levels] Sending {package.levelType} level: {package.worldName}, level {package.levelNumber} ({data.Length} bytes)");
+
+            for (int i = 0; i < partCount; i++)
+            {
+                int start = i * ModMessage.MaxPartBytes;
+
+                ModMessage message = NewMessage(ModMessage.Kind.Level);
+                message.part = (ushort)i;
+                message.partCount = (ushort)partCount;
+                message.length = (ushort)Math.Min(ModMessage.MaxPartBytes, data.Length - start);
+                message.bytes = new byte[message.length];
+                Array.Copy(data, start, message.bytes, 0, message.length);
+
+                SendToOthers(message, SendType.Reliable);
+            }
+
+            return true;
+        }
+
+        public static void SendReturnToMenu()
+        {
+            SendToOthers(NewMessage(ModMessage.Kind.ReturnToMenu), SendType.Reliable);
+        }
+
+        public static void SendHello()
+        {
+            SendToOthers(NewMessage(ModMessage.Kind.Hello), SendType.Unreliable);
+        }
+
+        private static ModMessage NewMessage(ModMessage.Kind kind)
+        {
+            if (!outgoing)
+            {
+                outgoing = ScriptableObject.CreateInstance<ModMessage>();
+                outgoing.version = ModMessage.ProtocolVersion;
+            }
+
+            outgoing.kind = kind;
+
+            return outgoing;
+        }
+
+        // Sends to everyone else in the session. Session.SendToAll would work out whether to send reliably from the
+        // channel's registration, and this channel can't be registered.
+        private static void SendToOthers(ModMessage message, SendType sendType)
         {
             if (!Network.Session.Exists)
             {
                 return;
             }
 
-            CustomSceneData sceneData = new CustomSceneData();
-            sceneData.world = world;
-            sceneData.level = (ushort)level;
-            sceneData.levelType = (ushort)levelType;
+            SessionBase session = SessionBase.Instance;
+            session.WriteToPacketSender(message, CustomChannel);
 
-            Network.Session.SendToAll(CustomChannel, sceneData);
+            foreach (SessionMember member in session.members)
+            {
+                if (member.IsRemote)
+                {
+                    session.packetSender.Send(member.Id, sendType);
+                }
+            }
+        }
+
+        // adding players is up to the host, so the co-op buttons are only shown to whoever can use them
+        private static bool CanManagePlayers
+        {
+            get { return !NetworkSystem.IsInSession || NetworkSystem.IsHost; }
+        }
+
+        public static void RefreshCoopButtons()
+        {
+            if (!onlineInviteButton || !localInviteButton)
+            {
+                return;
+            }
+
+            bool show = SBM.Shared.GameMode.Current == SBM.Shared.GameModeType.CoopStory && CanManagePlayers;
+
+            if (onlineInviteButton.gameObject.activeSelf != show)
+            {
+                onlineInviteButton.gameObject.SetActive(show);
+            }
+
+            if (localInviteButton.gameObject.activeSelf != show)
+            {
+                localInviteButton.gameObject.SetActive(show);
+            }
         }
 
         #endregion
@@ -238,13 +254,43 @@ namespace SBM_CustomLevels
         [HarmonyPrefix]
         static void IncreaseMaxPlayers(ref int maxPlayers, SessionAccess access)
         {
+            timeOfLastRemoteDataByAgentId.Clear();
+            GuestCompatibility.Reset();
             maxPlayers = 4;
+        }
+
+        private static bool ShouldSnapRemoteAuthDecs(Catobyte.Networking.Physics.Authority.NetworkAgent agent, TickNumber tickNumber)
+        {
+            bool snap = false;
+
+            if (tickNumber > agent.RemoteTickNumber)
+            {
+                DateTime now = DateTime.Now;
+
+                if (timeOfLastRemoteDataByAgentId.TryGetValue(agent.Id, out DateTime lastRemoteDataTime))
+                {
+                    if ((now - lastRemoteDataTime).TotalMilliseconds > 500.0)
+                    {
+                        snap = true;
+                    }
+
+                    timeOfLastRemoteDataByAgentId[agent.Id] = now;
+                }
+                else
+                {
+                    timeOfLastRemoteDataByAgentId.Add(agent.Id, now);
+                }
+            }
+
+            return snap;
         }
 
         [HarmonyPatch(typeof(NetworkSystem), "OnNetworkSession_MemberLeft")]
         [HarmonyPostfix]
         static void UpdateOnPlayerLeft(NetworkSystem __instance, NetworkUserId memberId)
         {
+            GuestCompatibility.Remove(memberId);
+
             if (!NetworkSystem.IsInSession)
             {
                 return;
@@ -282,8 +328,8 @@ namespace SBM_CustomLevels
         [HarmonyPrefix]
         static void UpdateOnlineInviteButtonCoop()
         {
-            onlineInviteButton.gameObject.SetActive(true);
-            localInviteButton.gameObject.SetActive(true);
+            onlineInviteButton.gameObject.SetActive(CanManagePlayers);
+            localInviteButton.gameObject.SetActive(CanManagePlayers);
 
             onlineInviteButton.gameObject.GetComponentInChildren<Text>().text = "Online: " + 0;
             localInviteButton.gameObject.GetComponentInChildren<Text>().text = "Local: " + 2;
@@ -301,8 +347,14 @@ namespace SBM_CustomLevels
         // allow the invite UI to properly invite more than 1 person
         [HarmonyPatch(typeof(SBM.UI.MainMenu.StoryMode.UIWorld5Model), "Awake")]
         [HarmonyPostfix]
-        static void UpdateInviteUI()
+        internal static void UpdateInviteUI()
         {
+            // already set up for this menu
+            if (onlineInviteButton)
+            {
+                return;
+            }
+
             // Networked Multiplayer Overrides
             Transform uiParent = GameObject.Find("Screen_StoryMode").transform;
 
@@ -322,6 +374,12 @@ namespace SBM_CustomLevels
             inviteButton.onSubmitSuccess = new UnityEngine.Events.UnityEvent();
             inviteButton.onSubmitSuccess.AddListener(delegate
             {
+                if (CanManagePlayers && PlayerTotal >= MaxPlayers)
+                {
+                    NoticePopup.Show(FullMessage);
+                    return;
+                }
+
                 if (!NetworkSystem.IsInSession)
                 {
                     var networkPanel = uiParent.Find("Panel_NetworkInvite").GetComponent<UITransitioner>();
@@ -332,21 +390,41 @@ namespace SBM_CustomLevels
 
                 if (NetworkSystem.IsHost)
                 {
-                    int userCount = SBM.Shared.PlayerRoster.LocalPlayerCount + NetworkSystem.RemoteUserCount;
-                    if (NetworkSystem.UserCount > 1 && userCount < 4)
+                    if (GuestCompatibility.HasUnmoddedGuest)
+                    {
+                        NoticePopup.Show("A player without the mod is connected. Only 2 players can play unless everyone has the mod.");
+                        return;
+                    }
+
+                    if (NetworkSystem.UserCount > 1)
                     {
                         var networkPanel = uiParent.Find("Panel_NetworkInvite").GetComponent<UITransitioner>();
 
                         networkPanel.Transition_Out_To_Top();
                         GameObject.Find("World Selector").GetComponent<UIFocusable>().Focus();
-                        NetworkSystem.InviteViaServiceOverlay();
+                        NetworkSystem.InviteViaServiceOverlay(delegate { });
                     }
                 }
             });
 
             onlineInviteButton = inviteButton;
 
-            localInviteButton = GameObject.Instantiate(inviteButton, inviteButton.transform.parent);
+            // The game adds a touch control to a button as it wakes up, and fails if the copy already has one.
+            // Copy under a disabled parent, so the control can be removed before the copy wakes up.
+            GameObject holder = new GameObject();
+            holder.SetActive(false);
+
+            localInviteButton = GameObject.Instantiate(inviteButton, holder.transform);
+
+            Component touchButton = localInviteButton.GetComponent("TouchButton");
+
+            if (touchButton)
+            {
+                GameObject.DestroyImmediate(touchButton);
+            }
+
+            localInviteButton.transform.SetParent(inviteButton.transform.parent, false);
+            GameObject.Destroy(holder);
 
             GameObject.Destroy(localInviteButton.gameObject.GetComponentInChildren<UnityEngine.Localization.PropertyVariants.GameObjectLocalizer>());
             GameObject.Destroy(localInviteButton.gameObject.GetComponentInChildren<UnityEngine.Localization.Components.LocalizeStringEvent>());
@@ -365,29 +443,45 @@ namespace SBM_CustomLevels
             localInviteButton.onSubmitSuccess = new UnityEngine.Events.UnityEvent();
             localInviteButton.onSubmitSuccess.AddListener(delegate
             {
-                // Register next controller
-                int userCount = SBM.Shared.PlayerRoster.LocalPlayerCount + NetworkSystem.RemoteUserCount;
-                if (userCount >= 4)
+                if (!CanManagePlayers)
                 {
                     return;
                 }
 
+                // Register next controller
+                int userCount = PlayerTotal;
+                if (userCount >= MaxPlayers)
+                {
+                    NoticePopup.Show(FullMessage);
+                    return;
+                }
+
+                if (GuestCompatibility.HasUnmoddedGuest && userCount >= GuestCompatibility.MaxStoryPlayersWithUnmoddedGuest)
+                {
+                    NoticePopup.Show("A player without the mod is connected. Only 2 players can play unless everyone has the mod.");
+                    return;
+                }
+
                 SBM.Shared.PlayerRoster.RegisterLocalPlayer(userCount + 1, userCount);
+                AssignHostAccountToLocalPlayers();
                 localText.text = "Local: " + SBM.Shared.PlayerRoster.LocalPlayerCount;
                 Debug.Log("Network User Count: " + userCount);
-                OverrideCoopPlayerProfileCount();
+                // OverrideCoopPlayerProfileCount();
             });
 
             localInviteButton.passCancelToParent = false;
             localInviteButton.onCancel = new UnityEngine.Events.UnityEvent();
             localInviteButton.onCancel.AddListener(delegate
             {
-                if (SBM.Shared.PlayerRoster.LocalPlayerCount > 1)
+                if (CanManagePlayers && SBM.Shared.PlayerRoster.LocalPlayerCount > 1)
                 {
-                    SBM.Shared.PlayerRoster.Deregister(SBM.Shared.PlayerRoster.LocalPlayerCount);
+                    RemoveLastLocalPlayer();
                     localText.text = "Local: " + SBM.Shared.PlayerRoster.LocalPlayerCount;
                 }
             });
+
+            // Picking a mode on the main menu shows or hides these, but returning from a level skips the main menu.
+            RefreshCoopButtons();
 
             var networkInvite = uiParent.Find("Panel_NetworkInvite").GetComponent<SBM.UI.MainMenu.StoryMode.UIStoryNetworkInvite>();
             var networkOnlineUI = uiParent.Find("UI_Bars/UI_Bar_Bottom/Networking/Network_Online").GetComponent<UITransitioner>();
@@ -425,8 +519,8 @@ namespace SBM_CustomLevels
 
                 networkInvite.GetComponent<UITransitioner>().Transition_Out_To_Top();
 
-                if (NetworkSystem.UserCount <= 2)
-                {
+                if (NetworkSystem.UserCount <= 2) 
+                { 
                     connectedPlayerUIs.Clear();
                     networkOnlineUI.anchoredPosWhenShown = new Vector3(125, 0);
                     networkOnlineUI.Transition_In_From_Bottom();
@@ -440,7 +534,7 @@ namespace SBM_CustomLevels
                     networkGO.anchoredPosWhenShown = new Vector3(125 + NetworkSystem.UserCount * 100, 0);
                     networkGO.Transition_In_From_Bottom();
                     var playerIcon = networkGO.transform.Find("RemotePlayerIcon").GetComponent<SBM.UI.Components.PlayerIcon.UIRemotePlayerIcon>();
-                    playerIcon.PlayerNumber = NetworkSystem.UserCount;
+                    playerIcon.RemoteUserIndex = NetworkSystem.RemoteUserCount - 1;
                     playerIcon.Refresh();
                 }
 
@@ -449,58 +543,137 @@ namespace SBM_CustomLevels
             });
         }
 
-        // loop through ALL players instead of just first 2 for coop
-        [HarmonyPatch(typeof(SBM.UI.Components.UIPlayerRoster), "ConfigureCoopPlayersForNetworkPlay")]
-        [HarmonyPrefix]
-        public static bool OverrideCoopPlayerProfileCount()
+        // player numbers are shared with remote players, so the last local player's isn't the local player count
+        private static void RemoveLastLocalPlayer()
         {
-            int localPlayerCount = SBM.Shared.PlayerRoster.LocalPlayerCount;
-            SBM.Shared.PlayerRoster.Clear();
+            var last = SBM.Shared.PlayerRoster.Profiles.Where(p => p.IsLocal).OrderBy(p => p.PlayerNumber).LastOrDefault();
 
-            for (int i = 0; i < localPlayerCount; i++)
+            if (last != null)
             {
-                SBM.Shared.PlayerRoster.RegisterLocalPlayer(i + 1, i);
-                var localProfile = SBM.Shared.PlayerRoster.GetProfile(i + 1);
-                NetworkUserId localUserId = NetworkSystem.LocalUserId;
-                string localUsername = NetworkSystem.LocalUsername;
-                localProfile.Overwrite(i + 1, i, SBM.Shared.Team.Red, localUserId, true, localUsername);
+                SBM.Shared.PlayerRoster.Deregister(last.PlayerNumber);
             }
+        }
 
-            if (!NetworkSystem.IsInSession)
+        // counts guests who aren't in the roster yet
+        private static int PlayerTotal
+        {
+            get
+            {
+                int remote = NetworkSystem.IsInSession ? NetworkSystem.RemoteUserCount : 0;
+
+                return SBM.Shared.PlayerRoster.LocalPlayerCount + remote;
+            }
+        }
+
+        private static void RefreshLocalButtonText()
+        {
+            if (localInviteButton)
+            {
+                localInviteButton.gameObject.GetComponentInChildren<Text>().text = "Local: " + SBM.Shared.PlayerRoster.LocalPlayerCount;
+            }
+        }
+
+        // removes local players until no more than the given number are playing, returns true if any were removed
+        public static bool RemoveExtraPlayers(int maxPlayers)
+        {
+            // only from the co-op menu, not during a level
+            if (LevelManager.InLevel || SBM.Shared.SceneSystem.CurrentScene.name != "Menu"
+                || SBM.Shared.GameMode.Current != SBM.Shared.GameModeType.CoopStory)
             {
                 return false;
             }
 
-            if (NetworkSystem.IsHost)
+            bool removed = false;
+
+            while (PlayerTotal > maxPlayers && SBM.Shared.PlayerRoster.LocalPlayerCount > 1)
             {
-                List<NetworkUser> remoteUsers = new List<NetworkUser>();
-                for (int i = 0; i < NetworkSystem.UserCount; i++)
+                RemoveLastLocalPlayer();
+                removed = true;
+            }
+
+            if (removed)
+            {
+                // renumber the remaining players
+                var roster = GameObject.FindObjectOfType<SBM.UI.Components.UIPlayerRoster>();
+
+                if (roster)
                 {
-                    if (NetworkSystem.UserIsRemote(NetworkSystem.instance.users[i].id))
-                    {
-                        remoteUsers.Add(NetworkSystem.instance.users[i]);
-                    }
+                    roster.ConfigureCoopPlayersForNetworkPlay();
                 }
 
-                for (int i = 0; i < remoteUsers.Count; i++)
+                RefreshLocalButtonText();
+            }
+
+            return removed;
+        }
+
+        // Other machines work out whose data moves which player by account ID, so the host's local players need the
+        // host's. Players registered during a session start without one.
+        private static void AssignHostAccountToLocalPlayers()
+        {
+            if (!NetworkSystem.IsInSession || !NetworkSystem.IsHost)
+            {
+                return;
+            }
+
+            foreach (var profile in SBM.Shared.PlayerRoster.Profiles)
+            {
+                if (profile.IsLocal)
                 {
-                    int id = SBM.Shared.PlayerRoster.LocalPlayerCount + NetworkSystem.RemoteUserCount - i;
-
-                    if (SBM.Shared.PlayerRoster.PlayerIsRegistered(id))
-                    {
-                        SBM.Shared.PlayerRoster.Deregister(id);
-                    }
-
-                    SBM.Shared.PlayerRoster.RegisterRemotePlayer(id, 0, 0, NetworkSystem.instance.users[i].Id);
-                    var remoteProfile = SBM.Shared.PlayerRoster.GetProfile(id);
-
-                    NetworkUserId remoteUserId = NetworkSystem.GetRemoteUserId(i); // i - 1, since this should start at 1 (first remote user)
-                    string remoteUsername = NetworkSystem.GetUsername(remoteUserId);
-                    Debug.Log(remoteUsername);
-                    Debug.Log(remoteUserId);
-                    remoteProfile.Overwrite(0, 0, SBM.Shared.Team.Red, remoteUserId, false, remoteUsername);
+                    profile.Overwrite(profile.LocalPlayerIndex, profile.InputDeviceIndex, profile.Team,
+                        NetworkSystem.LocalUserId, true, NetworkSystem.LocalUsername);
                 }
             }
+        }
+
+        // loop through ALL players instead of just first 2 for coop
+        [HarmonyPatch(typeof(SBM.UI.Components.UIPlayerRoster), "ConfigureCoopPlayersForNetworkPlay")]
+        [HarmonyPrefix]
+        public static bool OverrideCoopPlayerProfileCount(SBM.UI.Components.UIPlayerRoster __instance)
+        {
+            int localPlayerCount = SBM.Shared.PlayerRoster.LocalPlayerCount;
+            SBM.Shared.PlayerRoster.Clear();
+
+            // guests take priority over extra local players, since they have already joined
+            if (NetworkSystem.IsInSession && NetworkSystem.IsHost)
+            {
+                int room = Math.Max(1, MaxPlayers - NetworkSystem.RemoteUserCount);
+
+                if (localPlayerCount > room)
+                {
+                    localPlayerCount = room;
+                    NoticePopup.Show(ExtraPlayersRemovedMessage);
+                }
+            }
+
+            // Register local players
+            for (int i = 0; i < localPlayerCount; i++)
+            {
+                __instance.RegisterNextAvailablePlayerToInputDevice(i);
+            }
+
+            AssignHostAccountToLocalPlayers();
+            RefreshLocalButtonText();
+
+            if (!NetworkSystem.IsInSession || !NetworkSystem.IsHost)
+            {
+                return false;
+            }
+
+            var remoteUsers = NetworkSystem.instance.users.Where(u => NetworkSystem.UserIsRemote(u.id)).ToList();
+
+            // Register remote players
+            for (int i = 0; i < remoteUsers.Count() && SBM.Shared.PlayerRoster.GetNextAvailablePlayerNumber() > 0; i++)
+            {
+                __instance.RegisterNextAvailablePlayerToRemoteNetworkUser(i);
+            }
+
+            Debug.Log(
+                $"Users={NetworkSystem.UserCount}, " +
+                $"Remotes={NetworkSystem.RemoteUserCount}, " +
+                $"Players={SBM.Shared.Player.Count}, " +
+                $"Roster={SBM.Shared.PlayerRoster.Profiles.Count}"
+            );
 
             return false;
         }
@@ -530,25 +703,30 @@ namespace SBM_CustomLevels
 
             Debug.Log("Spawn Count: " + __instance.spawnPoints.Count);
 
-            for (int j = 0; j < SBM.Shared.PlayerRoster.Profiles.Count; j++)
+            int playerCount = SBM.Shared.Player.Count;
+
+            for (int j = 0; j < playerCount; j++)
             {
-                SBM.Shared.Player byNumber = SBM.Shared.Player.GetByNumber(SBM.Shared.PlayerRoster.GetPlayerNumber(j));
-
-                if (byNumber != null)
+                var player = SBM.Shared.Player.GetByIndex(j);
+                if (player == null)
                 {
-                    if (j >= __instance.spawnPoints.Count)
-                    {
-                        Vector3 lastSpawnPoint = __instance.spawnPoints.Last();
-
-                        byNumber.SpawnPoint = new Vector3(lastSpawnPoint.x + j, lastSpawnPoint.y, lastSpawnPoint.z);
-                        byNumber.Respawn();
-
-                        continue;
-                    }
-
-                    byNumber.SpawnPoint = __instance.spawnPoints[j];
-                    byNumber.Respawn();
+                    continue;
                 }
+
+                Vector3 spawnPoint;
+
+                if (j >= __instance.spawnPoints.Count)
+                {
+                    Vector3 last = __instance.spawnPoints.Last();
+                    spawnPoint = new Vector3(last.x + j, last.y, last.z);
+                }
+                else
+                {
+                    spawnPoint = __instance.spawnPoints[j];
+                }
+
+                player.SpawnPoint = spawnPoint;
+                player.Respawn();
             }
 
             return false;
@@ -729,18 +907,18 @@ namespace SBM_CustomLevels
                 }
                 __instance.SetTeamScore(SBM.Shared.Team.Red, (int)data.ScoreRedTeam);
                 __instance.SetTeamScore(SBM.Shared.Team.Blue, (int)data.ScoreBlueTeam);
-                __instance.Winner = SBM.Shared.Player.GetByNumber((int)data.WinningPlayerNumber);
+                SetPropertyValue(__instance, "Winner", SBM.Shared.Player.GetByNumber((int)data.WinningPlayerNumber));
                 if (data.RedTeamIsWinner)
                 {
-                    __instance.WinningTeam = new SBM.Shared.Team?(SBM.Shared.Team.Red);
+                    SetPropertyValue(__instance, "WinningTeam", new SBM.Shared.Team?(SBM.Shared.Team.Red));
                 }
                 else if (data.BlueTeamIsWinner)
                 {
-                    __instance.WinningTeam = new SBM.Shared.Team?(SBM.Shared.Team.Blue);
+                    SetPropertyValue(__instance, "WinningTeam", new SBM.Shared.Team?(SBM.Shared.Team.Blue));
                 }
                 else
                 {
-                    __instance.WinningTeam = null;
+                    SetPropertyValue(__instance, "WinningTeam", null);
                 }
             }
             if (!NetworkSystem.IsHost && senderIsHost)
@@ -815,43 +993,17 @@ namespace SBM_CustomLevels
                 }
                 if (physicsData.AuthDecs.Count == 0)
                 {
-                    byId.ClearRemoteAuthDecs();
+                    byId.ClearAuthorities();
                     return false;
                 }
-                for (int i = 0; i < physicsData.AuthDecs.Count; i++)
-                {
-                    byId.ReceiveRemoteAuthDec(physicsData.AuthDecs[i], tickNumber);
-                }
+
+                bool snap = ShouldSnapRemoteAuthDecs(byId, tickNumber);
+                byId.ReceiveRemoteAuthDecs(physicsData.AuthDecs, tickNumber, physicsData.AuthChainIndex, physicsData.DeclaredAuthChainIndices, snap);
             }
 
             return false;
         }
 
         #endregion
-
-        [Serializable]
-        public class CustomSceneData : NetworkData
-        {
-            // hashed version of the world based on world name, used to differentiate between worlds
-            public ulong world;
-            // integer identifier of level within a world 0-9 for the 10 levels (max) that exist in a world
-            public ushort level;
-            // integer identifier for type of level (using enum LevelManager.LevelType)
-            public ushort levelType;
-
-            public override void Serialize(ISerializer ser)
-            {
-                ser.Write(world);
-                ser.Write(level);
-                ser.Write(levelType);
-            }
-
-            public override void Deserialize(IDeserializer deser)
-            {
-                this.world = deser.Read<ulong>();
-                this.level = deser.Read<ushort>();
-                this.levelType = deser.Read<ushort>();
-            }
-        }
     }
 }

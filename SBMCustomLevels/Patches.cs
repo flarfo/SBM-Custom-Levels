@@ -1,6 +1,7 @@
 ﻿using HarmonyLib;
 using UnityEngine;
 using UnityEngine.SceneManagement;
+using System.Linq;
 using System.Collections.Generic;
 using System.Collections;
 using UnityEngine.UI;
@@ -59,6 +60,14 @@ namespace SBM_CustomLevels
             }
         }
 
+        // custom levels aren't in the game's level list, so there is no target time to show
+        [HarmonyPatch(typeof(SBM.UI.Game.StoryMode.UIStoryTimeDetails), "Start")]
+        [HarmonyPrefix]
+		static bool SkipTimeDetails()
+        {
+			return !(LevelManager.InLevel || EditorManager.InEditor);
+        }
+
         [HarmonyPatch(typeof(SBM.UI.Game.StoryMode.UIStoryTimeDetails), "GetSavedTimeRecord")]
         [HarmonyPrefix]
 		static bool StopGetRecord()
@@ -112,6 +121,82 @@ namespace SBM_CustomLevels
 			LevelManager.instance.StartCoroutine(WaitToEnableCollider(1, newCollider));
 		}
 
+		// The game's version sizes its array from the rail length but steps through it by adding floats,
+		// which overflows the array for some lengths.
+		[HarmonyPatch(typeof(SBM.Objects.World3.Minecart.MinecartRail), "Start")]
+		[HarmonyPrefix]
+		static bool SafeMinecartRailStart(SBM.Objects.World3.Minecart.MinecartRail __instance)
+		{
+			__instance.spline = __instance.GetComponent<Spline>();
+			__instance.Collider = __instance.GetComponentInChildren<MeshCollider>();
+			__instance.AllColliders = __instance.GetComponentsInChildren<Collider>();
+
+			float length = __instance.spline.Length;
+			var points = new SBM.Objects.World3.Minecart.MinecartRailPoint[Mathf.FloorToInt(length / 0.02f) + 1];
+
+			for (int i = 0; i < points.Length; i++)
+			{
+				CurveSample sample = __instance.spline.GetSampleAtDistance(Mathf.Min(i * 0.02f, length));
+
+				points[i] = new SBM.Objects.World3.Minecart.MinecartRailPoint
+				{
+					Position = __instance.transform.TransformPoint(sample.location),
+					Tangent = sample.tangent,
+					Normal = sample.normal
+				};
+			}
+
+			__instance.railPointsTree.BuildTree(points);
+
+			return false;
+		}
+
+		// The game sizes some box colliders (such as the piston platform) with a component that only runs
+		// in the Unity editor, so built levels have the size saved in the scene. Spawned prefabs don't.
+		[HarmonyPatch(typeof(Catobyte.Utilities.BoxColliderAutoSizer), "Update")]
+		[HarmonyPostfix]
+		static void SizeBoxColliders(Catobyte.Utilities.BoxColliderAutoSizer __instance)
+		{
+			if (LevelManager.InLevel || EditorManager.InEditor)
+			{
+				__instance.ResizeBoxCollider();
+			}
+		}
+
+		// Nobody is registered as a player in the editor, so the "not enough players" check would send it
+		// back to the menu as soon as it loads.
+		[HarmonyPatch(typeof(SBM.UI.Game.UIPlayerCountQuery), "Query")]
+		[HarmonyPrefix]
+		static bool KeepEditorWithoutPlayers()
+		{
+			return !EditorManager.InEditor;
+		}
+
+		// Game only allows pausing when the target scene is the current one, but custom levels keep target
+		// at 255 to stand out to remote players. Match them only while the game checks for the pause button.
+		[HarmonyPatch(typeof(SBM.Shared.GameManager), "Update")]
+		[HarmonyPrefix]
+		static void AllowPausingCustomLevel(out bool __state)
+		{
+			__state = LevelManager.InLevel && SceneSystem.TargetSceneIndex == 255;
+
+			if (__state)
+			{
+				SceneSystem.TargetSceneIndex = SceneSystem.CurrentSceneIndex;
+			}
+		}
+
+		[HarmonyPatch(typeof(SBM.Shared.GameManager), "Update")]
+		[HarmonyPostfix]
+		static void RestoreCustomLevelTarget(bool __state)
+		{
+			// leave it alone if the scene is being changed
+			if (__state && SceneSystem.TargetSceneIndex == SceneSystem.CurrentSceneIndex)
+			{
+				SceneSystem.TargetSceneIndex = 255;
+			}
+		}
+
 		// boulder spawners have .spawningEnabled set to false by default & the built-in method for enabling does not work for custom levels -- fixes
         [HarmonyPatch(typeof(SBM.Objects.World3.Boulder.BoulderSpawner), "OnGameManagerRoundStateSet")]
         [HarmonyPostfix]
@@ -128,9 +213,9 @@ namespace SBM_CustomLevels
             }
         }
 
-		[HarmonyPatch(typeof(SBM.Shared.Utilities.Water.Water), "OnValidate")]
-        [HarmonyPrefix]
-        static void UpdateWaterMesh(SBM.Shared.Utilities.Water.Water __instance)
+		// Builds the surface mesh for custom water. Water.Awake copies this mesh, and only animates it
+		// if it holds 4 rows of (xSegments + 1) vertices.
+		static void BuildWaterMesh(SBM.Shared.Utilities.Water.Water __instance)
         {
 			MeshRenderer component = __instance.gameObject.GetComponent<MeshRenderer>();
 			SBM.Shared.Utilities.Water.WaterMesh waterMesh = new SBM.Shared.Utilities.Water.WaterMesh();
@@ -206,16 +291,15 @@ namespace SBM_CustomLevels
 			}
 			waterMesh.GenerateTriangles(__instance.xSegments, 1, num, false);
 			int[] currentTriangleList2 = waterMesh.GetCurrentTriangleList(currentTriangleList.Length);
-			__instance.waterMesh = new Mesh
+			Mesh mesh = new Mesh
 			{
-				name = __instance.gameObject.gameObject.name + __instance.gameObject.gameObject.GetInstanceID().ToString() + "-Mesh"
+				name = __instance.gameObject.gameObject.name + __instance.gameObject.gameObject.GetEntityId().ToString() + "-Mesh"
 			};
-			__instance.MeshFilter.sharedMesh = __instance.waterMesh;
-			waterMesh.Build(ref __instance.waterMesh);
-			__instance.waterMesh.subMeshCount = 2;
-			__instance.waterMesh.SetTriangles(currentTriangleList, 0);
-			__instance.waterMesh.SetTriangles(currentTriangleList2, 1);
-			__instance.UpdateColliders();
+			__instance.GetComponent<MeshFilter>().sharedMesh = mesh;
+			waterMesh.Build(ref mesh);
+			mesh.subMeshCount = 2;
+			mesh.SetTriangles(currentTriangleList, 0);
+			mesh.SetTriangles(currentTriangleList2, 1);
         }
 
 		[HarmonyPatch(typeof(SBM.Shared.Utilities.Water.Water), "Awake")]
@@ -258,13 +342,60 @@ namespace SBM_CustomLevels
 			}
 
 			//__instance.GetComponent<MeshFilter>().mesh = EditorManager.defaultCube;
-			__instance.OnValidate();
+			BuildWaterMesh(__instance);
 
 			LevelManager.instance.curWaterHeight = 0;
 			LevelManager.instance.curWaterWidth = 0;
 
 			return true;
 		}
+
+		// Forces added while physics is stopped pile up, and would be released all at once when the test resumes.
+		[HarmonyPatch(typeof(SBM.Shared.Utilities.Water.Water), "FixedUpdate")]
+		[HarmonyPrefix]
+		static bool PauseWater()
+        {
+			return !EditorTestPaused();
+        }
+
+		static bool EditorTestPaused()
+        {
+			return EditorManager.InEditor && EditorManager.instance.Testing && EditorManager.instance.testingPaused;
+        }
+
+		// Ending a test removes water while the scene keeps running, which the game itself never does.
+		[HarmonyPatch(typeof(SBM.Shared.Utilities.Water.Water), "OnDestroy")]
+		[HarmonyPrefix]
+		static void CleanUpWater(SBM.Shared.Utilities.Water.Water __instance)
+        {
+			// fire jobs may still be reading the water data that is about to be freed
+			SBM.Shared.Utilities.Fire.FireSystem.fireUpdateJobHandle.Complete();
+			SBM.Shared.Utilities.Fire.FireSystem.flamethrowerUpdateJobHandle.Complete();
+
+			// the splash particles are a separate object
+			if (EditorManager.InEditor && __instance.ps_splash && !__instance.ps_splash.transform.IsChildOf(__instance.transform))
+            {
+				Object.Destroy(__instance.ps_splash.gameObject);
+            }
+        }
+
+		// Fire asks for the water data even if there is no water, and the game throws the first time.
+		[HarmonyPatch(typeof(SBM.Shared.Utilities.Water.Water), "UpdateWaterJobData")]
+		[HarmonyPrefix]
+		static bool NoWaterJobData()
+        {
+			if (SBM.Shared.Utilities.Water.Water.CountInScene > 0)
+            {
+				return true;
+            }
+
+			if (!SBM.Shared.Utilities.Water.Water.allWaterDatas.IsCreated)
+            {
+				SBM.Shared.Utilities.Water.Water.allWaterDatas = new Unity.Collections.NativeArray<SBM.Shared.Utilities.Water.WaterData>(0, Unity.Collections.Allocator.Persistent);
+            }
+
+			return false;
+        }
 
 		// if last focused button in group exceeds number of custom levels (e.g. 10 levels in a default world, custom world only has 2 levels)
 		// set focus to first level, so that a non-active button is not focused
@@ -365,8 +496,8 @@ namespace SBM_CustomLevels
         [HarmonyPrefix]
 		static bool FixStoryStartPatch(SBM.Objects.GameModes.Story.GameManagerStory __instance)
         {
-			if (LevelManager.InLevel)
-            {
+			if (LevelManager.InLevel || EditorManager.InEditor)
+			{
 				SBM.Shared.Cameras.TrackingCamera.ScheduleCenterOnTargets();
 
 				SBM.Shared.WorldResetHandler.ScanForResettables();
@@ -376,7 +507,7 @@ namespace SBM_CustomLevels
 			}
 
 			return true;
-        }
+		}
 
         [HarmonyPatch(typeof(SBM.Objects.GameModes.Basketball.Basketball), "Start")]
         [HarmonyPrefix]
@@ -401,9 +532,8 @@ namespace SBM_CustomLevels
 				Object.Destroy(__instance);
 				return false;
 			}
-
-			SBM.Shared.GameManager.Instance = __instance;
-			SBM.Shared.GameManager.Exists = true;
+			SetStaticPropertyValue(typeof(SBM.Shared.GameManager), "Instance", __instance);
+			SetStaticPropertyValue(typeof(SBM.Shared.GameManager), "Exists", true);
 			SBM.Shared.GameMode.Current = __instance.GameModeType;
 			__instance.timer = new SBM.Shared.Utilities.Timer();
 			__instance.scheduledRespawns = new SBM.Shared.Utilities.ExpirableList<SBM.Shared.Player>();
@@ -432,6 +562,29 @@ namespace SBM_CustomLevels
 			__instance.pausingEnabled = true;
 
 			SBM.Shared.Player.OnSuckedIntoWormhole += __instance.OnPlayerSuckedIntoWormhole;
+			return false;
+        }
+
+		// finishing a level while testing it in the editor restarts the test, instead of opening the level
+		// complete screen over the editor
+        [HarmonyPatch(typeof(SBM.Shared.GameManager), nameof(SBM.Shared.GameManager.EndRound))]
+        [HarmonyPrefix]
+		static bool RestartEditorTest(SBM.Shared.GameManager __instance)
+        {
+			if (!EditorManager.InEditor)
+            {
+				return true;
+            }
+
+			if (EditorManager.instance.Testing)
+            {
+				Debug.Log("[Editor] Level finished, restarting the test");
+
+				// leaves time for the wormhole's animation
+				__instance.timer.Stop();
+				__instance.ResetRound(true, 2f);
+            }
+
 			return false;
         }
 
@@ -470,7 +623,7 @@ namespace SBM_CustomLevels
         [HarmonyPrefix]
 		static bool StopGetNextLevel(ref SBM.Shared.Level.StoryLevel __result)
         {
-			if (LevelManager.InLevel)
+			if (LevelManager.InLevel || EditorManager.InEditor)
             {
 				__result = new SBM.Shared.Level.StoryLevel(1, 1, 1, 1);
 				return false;
@@ -486,7 +639,19 @@ namespace SBM_CustomLevels
         {
 			if (LevelManager.InLevel)
             {
+				// the host sends guests the next level
+				if (SBM.Shared.Networking.NetworkSystem.IsInSession && !SBM.Shared.Networking.NetworkSystem.IsHost)
+				{
+					return false;
+				}
+
 				string nextLevel = LevelManager.instance.GetNextLevel();
+
+				// someone without the mod joined during the level: go back to the menu instead
+				if (!GuestCompatibility.AllowStoryLevel(true))
+				{
+					nextLevel = string.Empty;
+				}
 
 				Debug.Log("NEXT LEVEL: " + nextLevel);
 
@@ -494,29 +659,21 @@ namespace SBM_CustomLevels
                 {
 					try
 					{
-						LevelManager.instance.BeginLoadLevel(false, false, nextLevel, -1, LevelManager.LevelType.Story);
-
-						int levelNumber = ushort.MaxValue;
-
-                        for (int i = 0; i < LevelManager.instance.currentWorld.levels.Count; i++)
-                        {
-							if (LevelManager.instance.currentWorld.levels[i].levelPath == nextLevel)
-                            {
-								levelNumber = i;
-                            }
-                        }
-
-						MultiplayerManager.SendCustomLevelData(LevelManager.instance.currentWorld.WorldHash, levelNumber, LevelManager.LevelType.Story);
+						if (!LevelManager.instance.BeginLoadLevel(false, false, nextLevel, LevelManager.instance.levelNumber, LevelManager.LevelType.Story) && !LevelManager.loading)
+						{
+							// too big to send to the guests
+							ReturnEveryoneToMenu();
+						}
 					}
-                    catch
+                    catch (System.Exception ex)
                     {
-						SceneSystem.LoadScene("Menu");
+						Debug.LogException(ex);
+						ReturnEveryoneToMenu();
 					}
 				}
                 else // if no next level, return to menu
                 {
-					SceneSystem.LoadScene("Menu");
-					MultiplayerManager.SendCustomLevelData(LevelManager.instance.currentWorld.WorldHash, ushort.MaxValue, LevelManager.LevelType.Story);
+					ReturnEveryoneToMenu();
 				}
 				
 				return false;
@@ -524,5 +681,11 @@ namespace SBM_CustomLevels
 
 			return true;	
         }
+
+		private static void ReturnEveryoneToMenu()
+		{
+			SceneSystem.LoadScene("Menu");
+			MultiplayerManager.SendReturnToMenu();
+		}
 	}
 }

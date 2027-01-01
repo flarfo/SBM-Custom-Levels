@@ -2,6 +2,7 @@
 using System.Linq;
 using UnityEngine;
 using System.IO;
+using System.Text.RegularExpressions;
 using System.Collections.Generic;
 using UnityEngine.EventSystems;
 using Newtonsoft.Json;
@@ -47,10 +48,14 @@ namespace SBM_CustomLevels.Editor
             {
                 testing = value;
 
-                Physics.autoSimulation = value;
+                Debug.Log($"[Editor] Testing = {value}, inEditor: {InEditor}, profiles: {SBM.Shared.PlayerRoster.profiles.Count}, player 1: {SBM.Shared.Player.GetByNumber(1) != null}");
+
+                Catobyte.Networking.Physics.NetworkPhysics.SimulatePhysics = value;
 
                 if (value)
                 {
+                    RefreshSpawnPoints();
+
                     // spawn player
                     if (SBM.Shared.PlayerRoster.profiles.Count < 1)
                     {
@@ -64,19 +69,29 @@ namespace SBM_CustomLevels.Editor
                         resettables[i].transformRecord = new Catobyte.Utilities.TransformRecord(resettables[i].gameObject.transform);
                     }
 
+                    foreach (PistonDataContainer piston in GameObject.FindObjectsOfType<PistonDataContainer>())
+                    {
+                        piston.Apply();
+                    }
+
+                    StartWaterTest();
+
                     SBM.Shared.Player.RegenerateAll();
+                    RefreshCameraTargets();
                     SBM.Shared.Cameras.TrackingCamera.ScheduleCenterOnTargets();
                 }
                 else
                 {
+                    EndWaterTest();
+
                     // destroy player
                     if (EditorManager.InEditor)
                     {
-                        var byNumber = SBM.Shared.Player.GetByNumber(1).gameObject;
+                        var player = SBM.Shared.Player.GetByNumber(1);
 
-                        if (byNumber)
+                        if (player)
                         {
-                            Destroy(byNumber);
+                            Destroy(player.gameObject);
                         }
                     }
                 }
@@ -86,10 +101,80 @@ namespace SBM_CustomLevels.Editor
                     SBM.Shared.WorldResetHandler.ScanForResettables();
                     SBM.Shared.GameManager.Instance.ResetRound(false, 0f);
                 }
+
+                Debug.Log($"[Editor] Testing = {value} finished");
             }
         }
 
+        private void StartWaterTest()
+        {
+            foreach (WaterDataContainer water in FindObjectsOfType<WaterDataContainer>())
+            {
+                // not the stamp tool's preview
+                if (ghostItem && ghostItem.gameObject == water.gameObject)
+                {
+                    continue;
+                }
+
+                try
+                {
+                    water.StartTest();
+                }
+                catch (Exception e)
+                {
+                    Debug.LogError($"[Editor] Couldn't start {water.name}: {e}");
+                }
+            }
+
+            Debug.Log($"[Editor] Water in test: {SBM.Shared.Utilities.Water.Water.CountInScene}");
+        }
+
+        private static void EndWaterTest()
+        {
+            foreach (WaterDataContainer water in FindObjectsOfType<WaterDataContainer>(true))
+            {
+                water.EndTest();
+            }
+
+            // any left over, such as in a copy of a parent object made during the test
+            foreach (TestWater water in FindObjectsOfType<TestWater>(true))
+            {
+                Destroy(water.gameObject);
+            }
+        }
+
+        // Deleted objects are only disabled, so that they can be restored by undo. The game keeps them in its
+        // lists, so without these two methods the player could start at a deleted spawn, and the camera would
+        // also follow deleted objects (such as a basketball).
+        private static void RefreshSpawnPoints()
+        {
+            var active = FindObjectsOfType<SBM.Shared.PlayerSpawnPoint>();
+
+            if (active.Length > 0)
+            {
+                SBM.Shared.PlayerSpawnPoint.all = active.OrderBy(spawn => spawn.transform.position.x).ToList();
+            }
+        }
+
+        private static void RefreshCameraTargets()
+        {
+            var targets = SBM.Shared.Cameras.CameraTarget.All;
+
+            int removed = targets.RemoveAll(target => !target || !target.gameObject.activeInHierarchy);
+
+            foreach (var target in FindObjectsOfType<SBM.Shared.Cameras.CameraTarget>())
+            {
+                if (!targets.Contains(target))
+                {
+                    targets.Add(target);
+                }
+            }
+
+            Debug.Log($"[Editor] Camera targets: {targets.Count}, following: {string.Join(", ", targets.Where(t => t.TrackingEnabled).Select(t => t.transform.root.name))}, ignored deleted: {removed}");
+        }
+
         public bool testingPaused = false;
+        private float? pausedWorldTime = null;
 
         public string selectedLevel;
 
@@ -165,9 +250,21 @@ namespace SBM_CustomLevels.Editor
 
         private void Update()
         {
+            if (InEditor && Input.GetKeyDown(KeyCode.Escape))
+            {
+                PauseGame();
+            }
+
             if (!InEditor || !editorUI)
             {
                 return;
+            }
+
+            // With the game's physics stopped, colliders don't follow objects that are spawned or moved,
+            // so clicks would miss them.
+            if (!Testing)
+            {
+                Physics.SyncTransforms();
             }
 
             bool ctrlClicked = false;
@@ -454,7 +551,49 @@ namespace SBM_CustomLevels.Editor
             }
         }
 
+        // The game's own pause input doesn't respond in the editor, so open its pause menu directly.
+        private void PauseGame()
+        {
+            var game = SBM.Shared.GameManager.Instance;
+
+            if (!game)
+            {
+                Debug.LogWarning("[Editor] Escape pressed, but there is no GameManager");
+                return;
+            }
+
+            Debug.Log($"[Editor] Escape pressed, paused: {game.isPaused}, pausing enabled: {game.pausingEnabled}, round: {game.roundState}, " +
+                $"scene: {SBM.Shared.SceneSystem.CurrentSceneIndex}, target: {SBM.Shared.SceneSystem.TargetSceneIndex}");
+
+            // the menu may have just closed from this same key press
+            if (!game.isPaused && game.timeSinceResumed > 0.5f)
+            {
+                game.SetGamePaused(true, true);
+            }
+        }
+
         // draw select box
+        // Tides follow the game's world time, so hold it still while a test is paused. Runs after the
+        // game has advanced it in GameManager.Update.
+        private void LateUpdate()
+        {
+            var game = SBM.Shared.GameManager.Instance;
+
+            if (!InEditor || !Testing || !testingPaused || !game)
+            {
+                pausedWorldTime = null;
+                return;
+            }
+
+            // a lower time means that the round was reset
+            if (pausedWorldTime == null || game.worldTime < pausedWorldTime)
+            {
+                pausedWorldTime = game.worldTime;
+            }
+
+            game.worldTime = pausedWorldTime.Value;
+        }
+
         private void OnGUI()
         {
             if (dragSelect)
@@ -479,8 +618,6 @@ namespace SBM_CustomLevels.Editor
 
         private void SelectWithinBounds(Rect rect)
         {
-            bool objSelected = false;
-
             foreach (EditorSelectable selectable in curSelected)
             {
                 selectable.Selected = false;
@@ -491,19 +628,17 @@ namespace SBM_CustomLevels.Editor
             foreach (EditorSelectable selectable in selectableObjects)
             {
                 Vector3 screenPos = CameraController.camera.WorldToScreenPoint(selectable.transform.position);
-                // since: rect y position has 0 at top, 1080 at bottom - camera y position is 1080 at top, 0 at bottom
-                Vector3 adjustedScreenPos = new Vector3(screenPos.x, 1080 - screenPos.y, screenPos.z);
+                // rect y has 0 at the top of the screen, screen positions have 0 at the bottom
+                Vector3 adjustedScreenPos = new Vector3(screenPos.x, Screen.height - screenPos.y, screenPos.z);
                 
                 if (rect.Contains(adjustedScreenPos))
                 {
                     selectable.Selected = true;
                     curSelected.Add(selectable);
-
-                    objSelected = true;
                 }
             }
 
-            EditorUI.instance.EnableInspector(objSelected);
+            RefreshInspector();
         }
 
         private void SelectObject(bool ctrlClicked)
@@ -561,6 +696,14 @@ namespace SBM_CustomLevels.Editor
                 lastRaycasts = hits;
             }
 
+            // compares where each collider is with where its object is
+            foreach (RaycastHit hit in rHits)
+            {
+                Debug.Log($"[Editor] Click hit {hit.collider.name} (root {hit.transform.root.name}), object at {hit.collider.transform.position}, collider at {hit.collider.bounds.center}");
+            }
+
+            Debug.Log($"[Editor] Click selected: {(hitSelectable ? hitSelectable.name : "nothing")}");
+
             if (hitSelectable)
             {
                 if (settingParent)
@@ -575,40 +718,6 @@ namespace SBM_CustomLevels.Editor
                     return;
                 }
 
-                bool activateWaterUI = false;
-                bool activateRailUI = false;
-                bool activateSplineUI = false;
-                bool activatePistonUI = false;
-                bool activateObjSettingsUI = false;
-                bool activateColorUI = false;
-
-                //check if water/minecart/flipblock etc to enable custom UI
-                if (hitSelectable.GetComponent<WaterDataContainer>())
-                {
-                    activateWaterUI = true;
-                }
-                else if (hitSelectable.GetComponent<PistonDataContainer>())
-                {
-                    activatePistonUI = true;
-                    activateObjSettingsUI = true;
-                }
-                else if (hitSelectable.GetComponent<SplineMeshNodeData>() && hitSelectable.gameObject.name == "RailNode")
-                {
-                    activateRailUI = true;
-                }
-                else if (hitSelectable.GetComponent<SplineMakerNodeData>() && hitSelectable.gameObject.name == "SplineNode")
-                { 
-                    activateSplineUI = true;
-                }
-                else if (hitSelectable.GetComponent<MeshSliceData>())
-                {
-                    activateObjSettingsUI = true;
-                }
-                else if (hitSelectable.GetComponent<ColorData>())
-                {
-                    activateColorUI = true;
-                }
-
                 //if control pressed, already selected objects will be deselected, nonselected objects will be appended to selection
                 if (ctrlClicked)
                 {
@@ -616,142 +725,123 @@ namespace SBM_CustomLevels.Editor
                     {
                         curSelected.Remove(hitSelectable);
                         hitSelectable.Selected = false;
-
-                        if (curSelected.Count == 0)
-                        {
-                            EditorUI.instance.EnableInspector(false);
-                            EditorUI.instance.EnableWaterUI(false);
-                            EditorUI.instance.EnablePistonUI(false);
-                            EditorUI.instance.EnableRailUI(false);
-                            EditorUI.instance.EnableObjSettingsUI(false);
-                            EditorUI.instance.EnableColorUI(false);
-
-                            EditorUI.instance.curWater = null;
-                            EditorUI.instance.curPiston = null;
-                            EditorUI.instance.curRailNode = null;
-
-                            return;
-                        }
                     }
                     else
                     {
-                        EditorUI.instance.EnableInspector(true);
-
                         curSelected.Add(hitSelectable);
                         hitSelectable.Selected = true;
                     }
-
-                    if (activateWaterUI)
-                    {
-                        EditorUI.instance.curWater = hitSelectable.GetComponent<WaterDataContainer>();
-                        EditorUI.instance.SetWaterKeyframes();
-                        EditorUI.instance.EnableWaterUI(true);
-                    }
-
-                    if (activatePistonUI)
-                    {
-                        EditorUI.instance.curPiston = hitSelectable.GetComponent<PistonDataContainer>();
-                        EditorUI.instance.SetPistonKeyframes();
-                        EditorUI.instance.EnablePistonUI(true);
-                    }
-
-                    if (activateRailUI)
-                    {
-                        EditorUI.instance.curRailNode = hitSelectable.GetComponent<SplineMeshNodeData>();
-                        EditorUI.instance.SetRailInformation();
-                        EditorUI.instance.EnableRailUI(true);
-                    }
-
-                    if (activateSplineUI)
-                    {
-                        EditorUI.instance.curSplineNode = hitSelectable.GetComponent<SplineMakerNodeData>();
-                        EditorUI.instance.SetSplineInformation();
-                    }
-                    
-                    if (activateObjSettingsUI)
-                    {
-                        EditorUI.instance.EnableObjSettingsUI(true);
-                        EditorUI.instance.SetObjSettingsInformation(hitSelectable.gameObject);
-                    }
-
-                    if (activateColorUI)
-                    {
-                        EditorUI.instance.EnableColorUI(true);
-                        EditorUI.instance.SetColorInformation(hitSelectable.gameObject);
-                    }
-
-                    return;
                 }
-
-                //disable all other selections
-                foreach (EditorSelectable selectable in curSelected)
+                else
                 {
-                    selectable.Selected = false;
-                }
+                    //disable all other selections
+                    foreach (EditorSelectable selectable in curSelected)
+                    {
+                        selectable.Selected = false;
+                    }
 
-                if (!hitSelectable.Selected)
-                {
                     curSelected = new List<EditorSelectable>() { hitSelectable };
                     hitSelectable.Selected = true;
                 }
 
-                if (activateWaterUI)
-                {
-                    EditorUI.instance.curWater = hitSelectable.GetComponent<WaterDataContainer>();
-                    EditorUI.instance.SetWaterKeyframes();
-                }
-                else
-                {
-                    EditorUI.instance.curWater = null;
-                }
+                RefreshInspector();
+            }
+        }
 
-                if (activatePistonUI)
-                {
-                    EditorUI.instance.curPiston = hitSelectable.GetComponent<PistonDataContainer>();
-                    EditorUI.instance.SetPistonKeyframes();
-                }
-                else
-                {
-                    EditorUI.instance.curPiston = null;
-                }
+        // Name without the suffixes that differ between copies of the same object.
+        private static string TypeName(EditorSelectable selectable)
+        {
+            return Regex.Replace(selectable.gameObject.name, @"\(Clone\)| \(\d+\)|_\d+$", "").Trim();
+        }
 
-                if (activateRailUI)
-                {
-                    EditorUI.instance.curRailNode = hitSelectable.GetComponent<SplineMeshNodeData>();
-                    EditorUI.instance.SetRailInformation();
-                }
-                else
-                {
-                    EditorUI.instance.curRailNode = null;
-                }
+        // Shows the inspector panels for the current selection. A mixed selection shows none; several
+        // objects of one type show '-' in place of their values.
+        public void RefreshInspector()
+        {
+            EditorUI ui = EditorUI.instance;
 
-                if (activateSplineUI)
-                {
-                    EditorUI.instance.curSplineNode = hitSelectable.GetComponent<SplineMakerNodeData>();
-                    EditorUI.instance.SetSplineInformation();
-                }
-                else
-                {
-                    EditorUI.instance.curSplineNode = null;
-                }
+            ui.curWater = null;
+            ui.curPiston = null;
+            ui.curRailNode = null;
+            ui.curSplineNode = null;
 
-                if (activateObjSettingsUI)
-                {
-                    EditorUI.instance.SetObjSettingsInformation(hitSelectable.gameObject);
-                }
+            if (curSelected.Count == 0 || curSelected.Any(s => TypeName(s) != TypeName(curSelected[0])))
+            {
+                ui.DisableOtherUIs(inspector: false);
+                return;
+            }
 
-                if (activateColorUI)
-                {
-                    EditorUI.instance.SetColorInformation(hitSelectable.gameObject);
-                }
+            EditorSelectable first = curSelected[0];
+            bool multiple = curSelected.Count > 1;
 
-                EditorUI.instance.EnableInspector(true);
-                EditorUI.instance.EnableWaterUI(activateWaterUI);
-                EditorUI.instance.EnablePistonUI(activatePistonUI);
-                EditorUI.instance.EnableRailUI(activateRailUI);
-                EditorUI.instance.EnableSplineUI(activateSplineUI);
-                EditorUI.instance.EnableObjSettingsUI(activateObjSettingsUI);
-                EditorUI.instance.EnableColorUI(activateColorUI);
+            bool water = false, piston = false, rail = false, spline = false, settings = false, color = false;
+
+            //check if water/minecart/flipblock etc to enable custom UI
+            if (first.GetComponent<WaterDataContainer>())
+            {
+                water = true;
+            }
+            else if (first.GetComponent<PistonDataContainer>())
+            {
+                piston = true;
+                settings = true;
+            }
+            else if (first.GetComponent<SplineMeshNodeData>() && first.gameObject.name == "RailNode")
+            {
+                rail = true;
+            }
+            else if (first.GetComponent<SplineMakerNodeData>() && first.gameObject.name == "SplineNode")
+            {
+                spline = true;
+            }
+            else if (first.GetComponent<MeshSliceData>())
+            {
+                settings = true;
+            }
+            else if (first.GetComponent<ColorData>())
+            {
+                color = true;
+            }
+
+            ui.DisableOtherUIs(true, water, piston, rail, spline, settings, color);
+
+            first.SetInspectorInfo();
+
+            // keyframes and node buttons only work on a single object
+            if (!multiple)
+            {
+                ui.curWater = first.GetComponent<WaterDataContainer>();
+                ui.curPiston = first.GetComponent<PistonDataContainer>();
+                ui.curRailNode = rail ? first.GetComponent<SplineMeshNodeData>() : null;
+                ui.curSplineNode = spline ? first.GetComponent<SplineMakerNodeData>() : null;
+            }
+
+            if (water)
+            {
+                ui.SetWaterKeyframes();
+            }
+
+            if (piston)
+            {
+                ui.SetPistonKeyframes();
+            }
+
+            ui.SetRailInformation();
+            ui.SetSplineInformation();
+
+            if (settings)
+            {
+                ui.SetObjSettingsInformation(first.gameObject);
+            }
+
+            if (color)
+            {
+                ui.SetColorInformation(first.gameObject);
+            }
+
+            if (multiple)
+            {
+                ui.SetMultipleValues();
             }
         }
 
@@ -1283,33 +1373,7 @@ namespace SBM_CustomLevels.Editor
                     }
                     else
                     {
-                        SBM.Shared.Utilities.Water.Water loadedWater;
-
-                        LevelManager.instance.curWaterHeight = waterObject.waterHeight;
-                        LevelManager.instance.curWaterWidth = waterObject.waterWidth;
-
-                        if (waterObject.w5)
-                        {
-                            //Destroy(loadedObject.transform.Find("Water_W5").gameObject);
-                            loadedWater = Instantiate(Resources.Load(waterObject.objectName) as GameObject, waterObject.GetPosition(), Quaternion.Euler(waterObject.GetRotation())).GetComponentInChildren<SBM.Shared.Utilities.Water.Water>();
-
-                            var meshSlice = loadedWater.transform.root.GetComponentInChildren<Catobyte.Utilities.MeshSliceAndStretch>();
-
-                            meshSlice.Size = new Vector3(waterObject.waterWidth, waterObject.waterHeight, 1.15f);
-                            meshSlice.Regenerate();
-                        }
-                        else
-                        {
-                            loadedWater = Instantiate(Resources.Load(waterObject.objectName) as GameObject, waterObject.GetPosition(), Quaternion.Euler(waterObject.GetRotation())).GetComponent<SBM.Shared.Utilities.Water.Water>();
-                        }
-
-                        if (waterObject.keyframes.Count > 0)
-                        {
-                            loadedWater.AnimateWaterHeight = true;
-                            loadedWater.WaterHeightVsTime = new AnimationCurve(waterObject.keyframes.ToArray());
-                        }
-
-                        loadedObject = loadedWater.transform.root.gameObject;
+                        loadedObject = CreateWater(waterObject);
                     }
                     break;
                 default:
@@ -1350,6 +1414,41 @@ namespace SBM_CustomLevels.Editor
             }
 
             return loadedObject;
+        }
+
+        /// <summary>
+        /// Creates the game's own water, for played levels and for testing in the editor.
+        /// Its size is applied by Patches.InitializeWaterValues.
+        /// </summary>
+        public static GameObject CreateWater(WaterObject waterObject)
+        {
+            SBM.Shared.Utilities.Water.Water loadedWater;
+
+            LevelManager.instance.curWaterHeight = waterObject.waterHeight;
+            LevelManager.instance.curWaterWidth = waterObject.waterWidth;
+
+            if (waterObject.w5)
+            {
+                //Destroy(loadedObject.transform.Find("Water_W5").gameObject);
+                loadedWater = Instantiate(Resources.Load(waterObject.objectName) as GameObject, waterObject.GetPosition(), Quaternion.Euler(waterObject.GetRotation())).GetComponentInChildren<SBM.Shared.Utilities.Water.Water>();
+
+                var meshSlice = loadedWater.transform.root.GetComponentInChildren<Catobyte.Utilities.MeshSliceAndStretch>();
+
+                meshSlice.Size = new Vector3(waterObject.waterWidth, waterObject.waterHeight, 1.15f);
+                meshSlice.Regenerate();
+            }
+            else
+            {
+                loadedWater = Instantiate(Resources.Load(waterObject.objectName) as GameObject, waterObject.GetPosition(), Quaternion.Euler(waterObject.GetRotation())).GetComponent<SBM.Shared.Utilities.Water.Water>();
+            }
+
+            if (waterObject.keyframes.Count > 0)
+            {
+                loadedWater.AnimateWaterHeight = true;
+                loadedWater.WaterHeightVsTime = new AnimationCurve(waterObject.keyframes.ToArray());
+            }
+
+            return loadedWater.transform.root.gameObject;
         }
 
         // (Legacy - version 1.3 and earlier) loads EXISTING level in editor mode
@@ -1862,7 +1961,7 @@ namespace SBM_CustomLevels.Editor
 
         private static void OnEditor(bool editorEnabled)
         {
-            Physics.autoSimulation = !editorEnabled;
+            Catobyte.Networking.Physics.NetworkPhysics.SimulatePhysics = !editorEnabled;
 
             Cursor.visible = editorEnabled;
 
@@ -1875,6 +1974,24 @@ namespace SBM_CustomLevels.Editor
                 Cursor.lockState = CursorLockMode.Locked;
             }
             
+        }
+
+        private static bool HasPhysicsColliders(MeshFilter filter)
+        {
+            Rigidbody body = filter.GetComponentInParent<Rigidbody>();
+
+            return body && body.GetComponentInChildren<Collider>();
+        }
+
+        private static void AddMeshCollider(GameObject go)
+        {
+            MeshCollider collider = go.AddComponent<MeshCollider>();
+
+            // moving objects only support convex colliders
+            if (go.GetComponentInParent<Rigidbody>())
+            {
+                collider.convex = true;
+            }
         }
 
         public static void AddColliderToObject(GameObject go)
@@ -1890,7 +2007,7 @@ namespace SBM_CustomLevels.Editor
             }
             else if (!go.GetComponent<Collider>() && go.GetComponent<MeshFilter>())
             {
-                go.AddComponent<MeshCollider>();
+                AddMeshCollider(go);
             }
             else
             {
@@ -1905,14 +2022,14 @@ namespace SBM_CustomLevels.Editor
                 }
                 else
                 {
-                    MeshFilter[] meshFilters = go.GetComponentsInChildren<MeshFilter>();
+                    // objects that move (like the carrot) and have colliders already can be clicked, and extra
+                    // ones would break their physics
+                    MeshFilter[] meshFilters = go.GetComponentsInChildren<MeshFilter>()
+                        .Where(filter => !HasPhysicsColliders(filter)).ToArray();
 
-                    if (meshFilters.Length != 0)
+                    foreach (MeshFilter filter in meshFilters)
                     {
-                        foreach (MeshFilter filter in meshFilters)
-                        {
-                            filter.gameObject.AddComponent<MeshCollider>();
-                        }
+                        AddMeshCollider(filter.gameObject);
                     }
                 }
             }

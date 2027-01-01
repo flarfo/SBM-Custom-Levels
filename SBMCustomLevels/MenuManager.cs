@@ -33,13 +33,15 @@ namespace SBM_CustomLevels
         private GameObject customPartyLevelSelect;
 
         private Level selectedPartyLevel;
+        private int selectedPartyLevelNumber;
         private LevelManager.LevelType lastLevelType = LevelManager.LevelType.None;
 
         //private GameObject addToWorldUI;
         //private Text addToWorldText;
 
         private World selectedWorld;
-        private bool worldsSelectsCreated = false;
+        // the world selector the custom worlds were added to, destroyed along with its menu
+        private UIWorldSelector builtSelector;
 
         private int worldCount = 0;
         private int selectedWorldIndex = 0;
@@ -155,8 +157,9 @@ namespace SBM_CustomLevels
                         {
                             break;
                         }
-
+                        
                         GameObject levelObject = customLevels.group[count2].gameObject;
+                        Debug.Log(levelObject.name + " " + count2);
                         levelObject.SetActive(true);
 
                         levelObject.GetComponentInChildren<Text>().text = (count2 + 1).ToString();
@@ -164,16 +167,22 @@ namespace SBM_CustomLevels
                         levelObject.GetComponent<UIFocusable>().onSubmitSuccess.RemoveAllListeners();
                         levelObject.GetComponent<UIFocusable>().onSubmitSuccess.AddListener(delegate
                         {
+                            Debug.Log(levelObject.name + " CLICKED");
                             EditorManager.instance.selectedLevel = level.levelPath;
                             EditorManager.InEditor = true;
+                            Debug.Log(EditorManager.instance.name);
 
                             if (File.ReadAllBytes(level.levelPath).Length != 0)
                             {
+                                Debug.Log("LOADING");
                                 LevelManager.instance.BeginLoadLevel(true, false, level.levelPath, 0, LevelManager.LevelType.Editor); // if level is not empty, load as existing level
+                                Debug.Log("LOADED");
                             }
                             else
                             {
+                                Debug.Log("LOADING EMPTY");
                                 LevelManager.instance.BeginLoadLevel(true, true, level.levelPath, 0, LevelManager.LevelType.Editor); // if level is empty, load as new level (create carrot, prefabs, etc.)
+                                Debug.Log("LOADED EMPTY");
                             }
                         });
 
@@ -315,32 +324,27 @@ namespace SBM_CustomLevels
             //string[] levels = Directory.GetFiles(worldPath);
             string levelName = "";
 
-            if (world.Name == "Deathmatch" || world.Name == "Basketball" || world.Name == "Carrot Grab")
+            // the menu has no room to show any more
+            if (world.levels.Count >= LevelLoader_Mod.maxLevels)
             {
-                // create random 18 digit identifier for party levels, allowing individual levels to be synced across network based on identifier
-                var random = new System.Random();
-                for (int i = 0; i < 18; i++) //  hash length max 18
-                    levelName = String.Concat(levelName, random.Next(10).ToString());
-                levelName += ".sbm";
+                return;
             }
-            else
+
+            for (int i = 0; i < LevelLoader_Mod.maxLevels; i++)
             {
-                for (int i = 0; i < world.levels.Count + 1; i++)
+                if (!File.Exists(Path.Combine(world.worldPath, (i + 1).ToString() + ".sbm")))
                 {
-                    if (i >= 10)
-                    {
-                        return;
-                    }
+                    levelName = (i + 1).ToString() + ".sbm";
 
-                    if (!File.Exists(Path.Combine(world.worldPath, (i + 1).ToString() + ".sbm")))
-                    {
-                        levelName = (i + 1).ToString() + ".sbm";
+                    Debug.Log("Success! Level created at: " + levelName);
 
-                        Debug.Log("Success! Level created at: " + levelName);
-
-                        break;
-                    }
+                    break;
                 }
+            }
+
+            if (levelName == "")
+            {
+                return;
             }
 
             string path = Path.Combine(world.worldPath, levelName);
@@ -377,7 +381,7 @@ namespace SBM_CustomLevels
 
             World world = new World(worldName);
 
-            if (worldsSelectsCreated)
+            if (builtSelector)
             {
                 instance.CreateNewWorld(world);
             }
@@ -394,19 +398,29 @@ namespace SBM_CustomLevels
 
         private void CreateWorldSelects()
         {
-            GameObject levelSelector = FindInactiveGameObject("Level Selector");
-
             foreach (World world in LevelLoader_Mod.worldsList)
             {
                 instance.CreateNewWorld(world);
             }
+        }
 
-            foreach (UIFocusable level in levelSelector.GetComponent<UIFocusableGroup>().group)
+        // adds the custom worlds to the story menu, unless this menu already has them
+        private void BuildCustomWorlds()
+        {
+            UIWorldSelector selector = FindInactiveGameObject<UIWorldSelector>("World Selector");
+
+            if (builtSelector == selector)
             {
-                level.gameObject.AddComponent<CustomLevelID>(); // add custom id component to identify which custom level each button points to
+                return;
             }
 
-            worldsSelectsCreated = true;
+            builtSelector = selector;
+            worldCount = 0;
+            customWorlds.Clear();
+
+            //CreateEditorWorldSelect();
+            CreateWorldSelects();
+            //CreateMenuUI();
         }
 
         private void CreateMenuUI()
@@ -680,6 +694,7 @@ namespace SBM_CustomLevels
                     panelSetup.Transition_In_From_Left();
                     FindObjectOfType<UI.MainMenu.PartyMode.UIPartyModeLevels>().selectedLevelIndex = 5;
                     selectedPartyLevel = levels[index];
+                    selectedPartyLevelNumber = index + 1;
                     selectedLevelImage.texture = customPartyTexture;
                 });
             }
@@ -702,12 +717,7 @@ namespace SBM_CustomLevels
         [HarmonyPostfix]
         static void CreateCustomWorlds()
         {
-            instance.worldCount = 0;
-            instance.customWorlds.Clear();
-
-            //instance.CreateEditorWorldSelect();
-            instance.CreateWorldSelects();
-            //instance.CreateMenuUI();
+            instance.BuildCustomWorlds();
         }
 
         [HarmonyPatch(typeof(UIWorldSelector), "SetSelectedWorldIndex")]
@@ -724,6 +734,43 @@ namespace SBM_CustomLevels
             }
 
             return true;
+        }
+
+        // identifies which custom level a level button points to
+        private static CustomLevelID GetLevelID(UI.MainMenu.StoryMode.UIStoryLevelButton button)
+        {
+            CustomLevelID levelID = button.GetComponent<CustomLevelID>();
+
+            return levelID ? levelID : button.gameObject.AddComponent<CustomLevelID>();
+        }
+
+        // the buttons take their locks and badges from the save data of the normal world, which don't apply to custom levels
+        [HarmonyPatch(typeof(UI.MainMenu.StoryMode.UIStoryLevelButton), "Refresh")]
+        [HarmonyPostfix]
+        static void UnlockCustomLevels(UI.MainMenu.StoryMode.UIStoryLevelButton __instance)
+        {
+            var buttons = __instance.GetComponentInParent<UI.MainMenu.StoryMode.UIStoryLevelButtons>(true);
+
+            if (!buttons || buttons.worldIndex < 5)
+            {
+                return;
+            }
+
+            bool noLevels = LevelLoader_Mod.worldsList[buttons.worldIndex - 5].levels.Count == 0;
+
+            __instance.isLocked = false;
+            __instance.levelLock.SetActive(noLevels);
+            __instance.levelUnlockRequirement.gameObject.SetActive(false);
+            __instance.levelLockedPlayerIcon.gameObject.SetActive(false);
+            __instance.badges.SetActive(false);
+            __instance.levelNumberText.gameObject.SetActive(true);
+
+            if (noLevels)
+            {
+                __instance.levelNumberText.text = "No";
+            }
+
+            __instance.GetComponent<UIFocusable>().SubmitAllowed = !__instance.waitingForCoopPlayer;
         }
 
         [HarmonyPatch(typeof(UI.MainMenu.StoryMode.UIStoryLevelButtons), "SetWorldIndex")]
@@ -749,7 +796,7 @@ namespace SBM_CustomLevels
                     levelButton.levelLock.SetActive(false);
                     levelButton.SetLevelNumber(i + 1);
 
-                    CustomLevelID levelID = levelButton.GetComponent<CustomLevelID>();
+                    CustomLevelID levelID = GetLevelID(levelButton);
                     levelID.ID = LevelLoader_Mod.worldsList[index - 5].levels[i].levelPath;
                     levelID.world = LevelLoader_Mod.worldsList[index - 5];
                     levelID.GetComponent<CustomLevelID>().levelNumber = i+1;
@@ -772,7 +819,7 @@ namespace SBM_CustomLevels
 
                     levelButton.GetComponentInChildren<Text>().text = "No";
                     levelButton.levelLock.SetActive(true);
-                    levelButton.GetComponent<CustomLevelID>().ID = "NULL LEVEL";
+                    GetLevelID(levelButton).ID = "NULL LEVEL";
                 }
 
                 return false;
@@ -786,10 +833,67 @@ namespace SBM_CustomLevels
             return true;
         }
 
+        // Returning from a level selects the world of the last played level in the save data, which custom levels
+        // don't add to. Select the custom world instead, and let the game pick its own if that isn't possible.
+        // Returning also opens the level list, while the world menu behind it stays off until the player backs out.
+        // The custom worlds and co-op buttons are normally set up when it turns on, which is too late here.
+        [HarmonyPatch(typeof(UIWorldSelector), "SetSelectedWorldIndexAsLastPlayed")]
+        [HarmonyPrefix]
+        static bool ReselectCustomWorld(UIWorldSelector __instance)
+        {
+            string worldName = LevelManager.worldToReselect;
+            LevelManager.worldToReselect = null;
+
+            try
+            {
+                MultiplayerManager.UpdateInviteUI();
+            }
+            catch (Exception ex)
+            {
+                Debug.LogException(ex);
+            }
+
+            if (worldName == null)
+            {
+                return true;
+            }
+
+            try
+            {
+                // the world or its levels may have been deleted since it was played
+                LevelLoader_Mod.UpdateWorldsList();
+                int index = LevelLoader_Mod.worldsList.FindIndex(world => world.Name == worldName);
+
+                if (index < 0 || LevelLoader_Mod.worldsList[index].levels.Count == 0)
+                {
+                    return true;
+                }
+
+                instance.BuildCustomWorlds();
+
+                __instance.onLastPlayedWorldSelected.Invoke(index + 5);
+                __instance.onSelectedWorldIsUnlocked.Invoke();
+                __instance.SetSelectedWorldIndex(index + 5);
+            }
+            catch (Exception ex)
+            {
+                // the game's own selection overwrites whatever was partly set up
+                Debug.LogException(ex);
+                return true;
+            }
+
+            return false;
+        }
+
         [HarmonyPatch(typeof(UI.MainMenu.StoryMode.UIStoryLevelButtons), "OnLevelButtonSubmit")]
         [HarmonyPrefix]
         static bool OverrideLevelSelect(UI.MainMenu.StoryMode.UIStoryLevelButton b)
         {
+            if (!GuestCompatibility.AllowStoryLevel(instance.selectedWorldIndex >= 5))
+            {
+                return false;
+            }
+
             if (instance.selectedWorldIndex >= 5) //if custom world selected, load custom level
             {
                 CustomLevelID levelID = b.GetComponent<CustomLevelID>();
@@ -800,21 +904,15 @@ namespace SBM_CustomLevels
 
                 try
                 {
-                    if (SBM.Shared.Networking.NetworkSystem.IsInSession)
-                    {
-                        // send world identifier to all other players when in network. levelID.levelNumber - 1, since levelID.levelNumber starts at 1 rather than 0.
-                        MultiplayerManager.SendCustomLevelData(levelID.world.WorldHash, levelID.levelNumber - 1, LevelManager.LevelType.Story);
-                        LevelManager.instance.BeginLoadLevel(false, false, levelID.ID, levelID.levelNumber, LevelManager.LevelType.Story, levelID.world);
-                    }
-                    else
-                    {
-                        LevelManager.instance.BeginLoadLevel(false, false, levelID.ID, levelID.levelNumber, LevelManager.LevelType.Story, levelID.world);
-                    }
+                    LevelManager.instance.BeginLoadLevel(false, false, levelID.ID, levelID.levelNumber, LevelManager.LevelType.Story, levelID.world);
 
                     return false;
                 }
-                catch
+                catch (Exception ex)
                 {
+                    Debug.LogException(ex);
+                    LevelManager.loading = false;
+
                     return false;
                 }
             }
@@ -834,6 +932,13 @@ namespace SBM_CustomLevels
             // if custom level
             if (__instance.selectedLevelIndex >= 5)
             {
+                if (GuestCompatibility.HasUnmoddedGuest)
+                {
+                    NoticePopup.Show("All players need the mod for custom levels.");
+                    instance.customPartyLevelSelect.GetComponent<UIFocusable>().onCancel.Invoke();
+                    return false;
+                }
+
                 if (SBM.Shared.Networking.NetworkSystem.IsInSession && SBM.Shared.Networking.NetworkSystem.IsHost && SBM.Shared.Networking.NetworkSystem.RemoteUserCount <= 0)
                 {
                     SBM.Shared.Networking.NetworkSystem.EndSession();
@@ -860,17 +965,19 @@ namespace SBM_CustomLevels
 
                 try
                 {
-                    if (SBM.Shared.Networking.NetworkSystem.IsInSession)
+                    __instance.onTransitionOutToLevel.Invoke();
+
+                    if (!LevelManager.instance.BeginLoadLevel(false, false, instance.selectedPartyLevel.levelPath, instance.selectedPartyLevelNumber, levelType))
                     {
-                        MultiplayerManager.SendCustomLevelData(instance.selectedPartyLevel.levelHash, 0, levelType);
+                        instance.customPartyLevelSelect.GetComponent<UIFocusable>().onCancel.Invoke();
+                        return false;
                     }
 
-                    __instance.onTransitionOutToLevel.Invoke();
-                    LevelManager.instance.BeginLoadLevel(false, false, instance.selectedPartyLevel.levelPath, 0, levelType);
                     instance.lastLevelType = levelType;
                 }
                 catch (Exception ex)
                 {
+                    Debug.LogException(ex);
                     instance.customPartyLevelSelect.GetComponent<UIFocusable>().onCancel.Invoke();
                 }
                 
@@ -887,6 +994,20 @@ namespace SBM_CustomLevels
             if (index >= 5)
             {
                 __instance.SetTargetColor(new Color32(204, 0, 0, 255));
+
+                return false;
+            }
+
+            return true;
+        }
+
+        [HarmonyPatch(typeof(UI.MainMenu.StoryMode.UIWorldColorTargetGroup), "SetWorldIndexImmediate")]
+        [HarmonyPrefix]
+        static bool OverrideWorldUIColorImmediate(UI.MainMenu.StoryMode.UIWorldColorTargetGroup __instance, int index)
+        {
+            if (index >= 5)
+            {
+                __instance.SetColorImmediate(new Color32(204, 0, 0, 255));
 
                 return false;
             }
