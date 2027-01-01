@@ -131,6 +131,9 @@ namespace SBM_CustomLevels
 
             Dictionary<int, DefaultObject> objectsDict = new Dictionary<int, DefaultObject>();
 
+            // IDs only need to be unique within a level file; they link children to their parent
+            Dictionary<EditorSelectable, int> saveIds = objects.Select((obj, index) => new { obj, index }).ToDictionary(x => x.obj, x => x.index);
+
             for (int i = 0; i < objects.Count; i++)
             {
                 //TODO: make sure not to consider children BEFORE their parent
@@ -147,7 +150,7 @@ namespace SBM_CustomLevels
 
                 parent.isChild = objects[i].isChild;
 
-                objectsDict.Add(objects[i].GetInstanceID(), parent);
+                objectsDict.Add(saveIds[objects[i]], parent);
 
                 foreach (Transform childTransform in objects[i].transform)
                 {
@@ -156,7 +159,7 @@ namespace SBM_CustomLevels
                         // make sure child is active to save, otherwise deleted children will be recorded
                         if (childTransform.gameObject.activeSelf)
                         {
-                            parent.children.Add(child.GetInstanceID());
+                            parent.children.Add(saveIds[child]);
                         }
                     }
                 }
