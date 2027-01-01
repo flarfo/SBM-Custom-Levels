@@ -233,6 +233,12 @@ namespace SBM_CustomLevels
             foreach (var meshFilter in GetComponentsInChildren<MeshFilter>())
             {
 
+                // Generated meshes may not exist yet, and some game meshes can't be read from code
+                if (!meshFilter.sharedMesh || !meshFilter.sharedMesh.isReadable)
+                {
+                    continue;
+                }
+
                 // Skip if smooth normals have already been adopted
                 if (!registeredMeshes.Add(meshFilter.sharedMesh))
                 {
@@ -258,6 +264,11 @@ namespace SBM_CustomLevels
             // Clear UV3 on skinned mesh renderers
             foreach (var skinnedMeshRenderer in GetComponentsInChildren<SkinnedMeshRenderer>())
             {
+
+                if (!skinnedMeshRenderer.sharedMesh || !skinnedMeshRenderer.sharedMesh.isReadable)
+                {
+                    continue;
+                }
 
                 // Skip if UV3 has already been reset
                 if (!registeredMeshes.Add(skinnedMeshRenderer.sharedMesh))
