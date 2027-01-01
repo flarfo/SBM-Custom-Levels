@@ -368,7 +368,7 @@ namespace SBM_CustomLevels.Editor
                 if (EditorManager.instance.Testing)
                 {
                     EditorManager.instance.testingPaused = !EditorManager.instance.testingPaused;
-                    Physics.autoSimulation = !EditorManager.instance.testingPaused;
+                    Catobyte.Networking.Physics.NetworkPhysics.SimulatePhysics = !EditorManager.instance.testingPaused;
                     
                     pauseIcon.gameObject.SetActive(!EditorManager.instance.testingPaused);
                     resumeIcon.gameObject.SetActive(EditorManager.instance.testingPaused);
@@ -542,8 +542,16 @@ namespace SBM_CustomLevels.Editor
 
                 if (float.TryParse(value, out float result))
                 {
-                    Vector3 pos = new Vector3(result, curSplineNode.transform.localPosition.y, curSplineNode.transform.localPosition.z);
-                    curRailNode.transform.localPosition = pos;
+                    foreach (EditorSelectable selectable in EditorManager.instance.curSelected)
+                    {
+                        if (!selectable.TryGetComponent(out SplineMakerNodeData node))
+                        {
+                            continue;
+                        }
+
+                        Vector3 pos = new Vector3(result, node.transform.localPosition.y, node.transform.localPosition.z);
+                        node.transform.localPosition = pos;
+                    }
                 }
             });
 
@@ -561,8 +569,16 @@ namespace SBM_CustomLevels.Editor
 
                 if (float.TryParse(value, out float result))
                 {
-                    Vector3 pos = new Vector3(curSplineNode.transform.localPosition.x, result, curSplineNode.transform.localPosition.z);
-                    curRailNode.transform.localPosition = pos;
+                    foreach (EditorSelectable selectable in EditorManager.instance.curSelected)
+                    {
+                        if (!selectable.TryGetComponent(out SplineMakerNodeData node))
+                        {
+                            continue;
+                        }
+
+                        Vector3 pos = new Vector3(node.transform.localPosition.x, result, node.transform.localPosition.z);
+                        node.transform.localPosition = pos;
+                    }
                 }
             });
 
@@ -580,8 +596,16 @@ namespace SBM_CustomLevels.Editor
 
                 if (float.TryParse(value, out float result))
                 {
-                    Vector3 pos = new Vector3(curSplineNode.transform.localPosition.x, curSplineNode.transform.localPosition.y, result);
-                    curRailNode.transform.localPosition = pos;
+                    foreach (EditorSelectable selectable in EditorManager.instance.curSelected)
+                    {
+                        if (!selectable.TryGetComponent(out SplineMakerNodeData node))
+                        {
+                            continue;
+                        }
+
+                        Vector3 pos = new Vector3(node.transform.localPosition.x, node.transform.localPosition.y, result);
+                        node.transform.localPosition = pos;
+                    }
                 }
             });
 
@@ -599,9 +623,17 @@ namespace SBM_CustomLevels.Editor
 
                 if (float.TryParse(value, out float result))
                 {
-                    Vector3 pos = new Vector3(result, curRailNode.node.Position.y, curRailNode.node.Position.z);
-                    curRailNode.node.Position = pos;
-                    curRailNode.transform.localPosition = pos;
+                    foreach (EditorSelectable selectable in EditorManager.instance.curSelected)
+                    {
+                        if (!selectable.TryGetComponent(out SplineMeshNodeData node))
+                        {
+                            continue;
+                        }
+
+                        Vector3 pos = new Vector3(result, node.node.Position.y, node.node.Position.z);
+                        node.node.Position = pos;
+                        node.transform.localPosition = pos;
+                    }
                 }
             });
 
@@ -619,9 +651,17 @@ namespace SBM_CustomLevels.Editor
 
                 if (float.TryParse(value, out float result))
                 {
-                    Vector3 pos = new Vector3(curRailNode.node.Position.x, result, curRailNode.node.Position.z);
-                    curRailNode.node.Position = pos;
-                    curRailNode.transform.localPosition = pos;
+                    foreach (EditorSelectable selectable in EditorManager.instance.curSelected)
+                    {
+                        if (!selectable.TryGetComponent(out SplineMeshNodeData node))
+                        {
+                            continue;
+                        }
+
+                        Vector3 pos = new Vector3(node.node.Position.x, result, node.node.Position.z);
+                        node.node.Position = pos;
+                        node.transform.localPosition = pos;
+                    }
                 }
             });
 
@@ -639,9 +679,17 @@ namespace SBM_CustomLevels.Editor
 
                 if (float.TryParse(value, out float result))
                 {
-                    Vector3 pos = new Vector3(curRailNode.node.Position.x, curRailNode.node.Position.y, result);
-                    curRailNode.node.Position = pos;
-                    curRailNode.transform.localPosition = pos;
+                    foreach (EditorSelectable selectable in EditorManager.instance.curSelected)
+                    {
+                        if (!selectable.TryGetComponent(out SplineMeshNodeData node))
+                        {
+                            continue;
+                        }
+
+                        Vector3 pos = new Vector3(node.node.Position.x, node.node.Position.y, result);
+                        node.node.Position = pos;
+                        node.transform.localPosition = pos;
+                    }
                 }
             });
 
@@ -659,7 +707,15 @@ namespace SBM_CustomLevels.Editor
 
                 if (float.TryParse(value, out float result))
                 {
-                    curRailNode.node.Up = new Vector3(result, curRailNode.node.Up.y, curRailNode.node.Up.z);
+                    foreach (EditorSelectable selectable in EditorManager.instance.curSelected)
+                    {
+                        if (!selectable.TryGetComponent(out SplineMeshNodeData node))
+                        {
+                            continue;
+                        }
+
+                        node.node.Up = new Vector3(result, node.node.Up.y, node.node.Up.z);
+                    }
                 }
             });
 
@@ -677,7 +733,15 @@ namespace SBM_CustomLevels.Editor
 
                 if (float.TryParse(value, out float result))
                 {
-                    curRailNode.node.Up = new Vector3(curRailNode.node.Up.x, result, curRailNode.node.Up.z);
+                    foreach (EditorSelectable selectable in EditorManager.instance.curSelected)
+                    {
+                        if (!selectable.TryGetComponent(out SplineMeshNodeData node))
+                        {
+                            continue;
+                        }
+
+                        node.node.Up = new Vector3(node.node.Up.x, result, node.node.Up.z);
+                    }
                 }
             });
 
@@ -695,7 +759,15 @@ namespace SBM_CustomLevels.Editor
 
                 if (float.TryParse(value, out float result))
                 {
-                    curRailNode.node.Up = new Vector3(curRailNode.node.Up.x, curRailNode.node.Up.y, result);
+                    foreach (EditorSelectable selectable in EditorManager.instance.curSelected)
+                    {
+                        if (!selectable.TryGetComponent(out SplineMeshNodeData node))
+                        {
+                            continue;
+                        }
+
+                        node.node.Up = new Vector3(node.node.Up.x, node.node.Up.y, result);
+                    }
                 }
             });
 
@@ -1434,6 +1506,15 @@ namespace SBM_CustomLevels.Editor
                     GameObject spawnedObject;
                     Vector3 centerPos = EditorManager.instance.editorCamera.ScreenToWorldPoint(new Vector3(Screen.width / 2, Screen.height / 2, 0));
                     
+                    Debug.Log($"[Editor] Spawn button: {button.gameObject.name}");
+
+                    // the game has moved this prefab to its unused folder
+                    if (button.gameObject.name == "BurningPlatform")
+                    {
+                        Debug.LogWarning("[Editor] BurningPlatform is not available in the game, nothing spawned");
+                        return;
+                    }
+
                     switch (button.gameObject.name)
                     {
                         case "Water_W4":
@@ -1660,46 +1741,13 @@ namespace SBM_CustomLevels.Editor
                     }
 
                     // attempt to add collision if necessary
-                    if (spawnedObject.TryGetComponent(out MeshCollider meshCollider))
-                    {
-                        meshCollider.enabled = true;
-                    }
-                    else if (spawnedObject.GetComponent<Collider>())
-                    {
-
-                    }
-                    else if (!spawnedObject.GetComponent<Collider>() && spawnedObject.GetComponent<MeshFilter>())
-                    {
-                        spawnedObject.AddComponent<MeshCollider>();
-                    }
-                    else
-                    {
-                        MeshCollider[] meshColliders = spawnedObject.GetComponentsInChildren<MeshCollider>();
-
-                        if (meshColliders.Length != 0)
-                        {
-                            foreach (MeshCollider collider in meshColliders)
-                            {
-                                collider.enabled = true;
-                            }
-                        }
-                        else
-                        {
-                            MeshFilter[] meshFilters = spawnedObject.GetComponentsInChildren<MeshFilter>();
-
-                            if (meshFilters.Length != 0)
-                            {
-                                foreach (MeshFilter filter in meshFilters)
-                                {
-                                    filter.gameObject.AddComponent<MeshCollider>();
-                                }
-                            }
-                        }
-                    }
+                    EditorManager.AddColliderToObject(spawnedObject);
 
                     Outline outline = spawnedObject.AddComponent<Outline>();
                     EditorSelectable selectable = spawnedObject.AddComponent<EditorSelectable>();
                     selectable.outline = outline;
+
+                    Debug.Log($"[Editor] Spawned {spawnedObject.name} at {spawnedObject.transform.position}, colliders: {spawnedObject.GetComponentsInChildren<Collider>().Length}");
 
                     foreach (EditorSelectable curSelectable in EditorManager.instance.curSelected)
                     {
@@ -2090,7 +2138,7 @@ namespace SBM_CustomLevels.Editor
 
                 for (int i = 0; i < flipBlock.spikesEnabled.Length; i++)
                 {
-                    flipBlockSpikeToggles[i].isOn = flipBlock.spikesEnabled[i];
+                    flipBlockSpikeToggles[i].SetIsOnWithoutNotify(flipBlock.spikesEnabled[i]);
                 }
 
                 flipBlockSettingsContainer.SetActive(true);
@@ -2286,6 +2334,36 @@ namespace SBM_CustomLevels.Editor
             scaleField[0].text = scale.x.ToString();
             scaleField[1].text = scale.y.ToString();
             scaleField[2].text = scale.z.ToString();
+        }
+
+        // Replaces the values in the custom panels when several objects of one type are selected.
+        public void SetMultipleValues()
+        {
+            var fields = waterSizeField
+                .Concat(sizeField)
+                .Concat(railPositionField)
+                .Concat(railDirectionField)
+                .Concat(railUpField)
+                .Concat(splinePositionField)
+                .Concat(colorValuesField)
+                .Concat(new[] { flipBlockDegrees, flipBlockTime, pistonMaxTravel, pistonShaftLength });
+
+            foreach (InputField field in fields)
+            {
+                field.text = "-";
+            }
+
+            foreach (GameObject checkmark in flipBlockCheckmarks)
+            {
+                checkmark.SetActive(false);
+            }
+
+            foreach (Toggle toggle in flipBlockSpikeToggles)
+            {
+                toggle.SetIsOnWithoutNotify(false);
+            }
+
+            colorDisplay.color = Color.gray;
         }
 
         public void SetInspectorSize(MeshSliceData meshData)
