@@ -138,6 +138,9 @@
     <Reference Include="UnityEngine.CoreModule">
       <HintPath>..\ref\UnityEngine.CoreModule.dll</HintPath>
     </Reference>
+    <Reference Include="UnityEngine.TextRenderingModule">
+      <HintPath>C:\Program Files (x86)\Steam\steamapps\common\Super Bunny Man\Super Bunny Man_Data\Managed\UnityEngine.TextRenderingModule.dll</HintPath>
+    </Reference>
     <Reference Include="UnityEngine.IMGUIModule">
       <HintPath>C:\Program Files (x86)\Steam\steamapps\common\Super Bunny Man\Super Bunny Man_Data\Managed\UnityEngine.IMGUIModule.dll</HintPath>
     </Reference>
@@ -175,6 +178,9 @@
     <Compile Include="SBMCustomLevels\Editor\EditorSelectable.cs" />
     <Compile Include="SBMCustomLevels\Editor\EditorUI.cs" />
     <Compile Include="SBMCustomLevels\Extensions.cs" />
+    <Compile Include="SBMCustomLevels\GuestCompatibility.cs" />
+    <Compile Include="SBMCustomLevels\LevelTransfer.cs" />
+    <Compile Include="SBMCustomLevels\NoticePopup.cs" />
     <Compile Include="SBMCustomLevels\Object Wrappers\ColorBlockObject.cs" />
     <Compile Include="SBMCustomLevels\Object Wrappers\LegacyJSONObjectContainer.cs" />
     <Compile Include="SBMCustomLevels\Object Wrappers\SeeSawObject.cs" />
