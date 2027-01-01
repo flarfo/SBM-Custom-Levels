@@ -214,11 +214,14 @@
     <Compile Include="SBMCustomLevels\Objects\SplineSmoother.cs" />
   </ItemGroup>
   <ItemGroup>
-    <EmbeddedResource Include="BundleWindows\sbm-bundle" />
-    <EmbeddedResource Include="BundleWindows\scene-bundle" />
+    <EmbeddedResource Include="BundleLinux\sbm-bundle" />
+    <EmbeddedResource Include="BundleLinux\scene-bundle" />
+    <EmbeddedResource Include="BundleLinux\ui-bundle" />
+    <None Include="BundleWindows\sbm-bundle" />
+    <None Include="BundleWindows\scene-bundle" />
   </ItemGroup>
   <ItemGroup>
-    <EmbeddedResource Include="BundleWindows\ui-bundle" />
+    <None Include="BundleWindows\ui-bundle" />
   </ItemGroup>
   <ItemGroup>
     <None Include=".editorconfig" />
